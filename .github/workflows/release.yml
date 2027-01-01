@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
@@ -77,11 +77,6 @@ jobs:
           cmake --build build/test
           ctest --test-dir build/test --output-on-failure -j
 
-      - name: Build FrostInk for X3/X4
-        env:
-          CROSSINK_RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
-        run: pio run -e default
-
       - name: Install simulator dependencies
         run: |
           sudo apt-get update
@@ -89,6 +84,11 @@ jobs:
 
       - name: Smoke test Frost theme
         run: python3 scripts/run_simulator_smoke_test.py --env simulator --theme frost
+
+      - name: Build FrostInk for X3/X4
+        env:
+          CROSSINK_RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
+        run: pio run -e default
 
       - name: Write checksum
         shell: bash

@@ -694,7 +694,8 @@ void runBenchmarks() {
     }
     const double optMs = std::chrono::duration<double, std::milli>(Clock::now() - t1).count() / ITERS;
     std::printf(
-        "  Landscape 7-strip      : CPU %.3f ms -> %.3f ms (%.1f%% less time, %.1fx) | opens %zu -> %zu | SD read %.0f KB "
+        "  Landscape 7-strip      : CPU %.3f ms -> %.3f ms (%.1f%% less time, %.1fx) | opens %zu -> %zu | SD read %.0f "
+        "KB "
         "-> "
         "%.0f KB (-%.1f%%)\n",
         baseMs, optMs, (1.0 - optMs / baseMs) * 100.0, baseMs / optMs, baseOpens / ITERS, optOpens / ITERS,

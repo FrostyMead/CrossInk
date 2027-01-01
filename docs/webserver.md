@@ -18,6 +18,19 @@ The web server is available while the device is in **File Transfer** or
 The server does not require authentication. Use it only on trusted private
 networks or in hotspot mode when you control who is connected.
 
+## Browsing the library
+
+Open **Library** to see titles from the top level of the SD card, `/Books` and
+`/Comics`. Open individual folders to browse nested series. Use **Covers** to
+switch to the grid and **Files** to manage files or find firmware updates.
+Select a cover to download that book.
+
+The browser requests ZIP metadata and artwork one book at a time as you scroll.
+EPUB titles and authors appear as their metadata loads. Search matches filenames
+and loaded metadata. CBZ previews use a cover image or the first image in natural
+filename order. Text files, XTC and unsupported archives get a title card.
+Cover images over 4 MiB cannot be previewed.
+
 ## Starting File Transfer
 
 1. From the Home screen, select **File Transfer**.
@@ -28,6 +41,15 @@ networks or in hotspot mode when you control who is connected.
 | **Join Network**     | You want the reader to join an existing Wi-Fi network.                 |
 | **Calibre Wireless** | You want to receive books from the CrossPoint Calibre plugin workflow. |
 | **Create Hotspot**   | You want the reader to create its own open Wi-Fi network.              |
+
+## Sending books and manga
+
+Open the reader's QR code on your phone or use the displayed address on your computer.
+
+- **Add books** opens the upload picker in `/Books`. Select several books at once or drop them into the picker. EPUB optimization is optional.
+- **Add manga** opens Manga Lab in `/Comics`. Drop a CBZ, ZIP or comic EPUB, or choose an image folder. Check reading order, preview a panel and choose **Send to reader**. **Save EPUB** keeps a copy on your computer instead.
+- For a series, choose **Browse comics**, create and open a folder, then choose **Add manga** there. Duplicate uploads receive numbered filenames.
+- **Check for updates** on Home compares the installed version with [published FrostInk releases](https://github.com/FrostyMead/CrossInk/releases). See [OTA instructions](frostink-ota.md) for installation.
 
 ## Join Network Mode
 

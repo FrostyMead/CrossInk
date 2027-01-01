@@ -56,7 +56,17 @@ class RecentBooksGridActivity final : public Activity {
   std::unique_ptr<char[]> scanNameBuffer;
   int loadedPageStart = NO_PAGE_LOADED;
 
-  void loadBooks();
+  // Keep only one sorted window in RAM. The cursor takes ownership of an
+  // existing entry when navigating, so it needs no extra path copy.
+  BookState boundary;
+  int windowStart = 0;
+  int shelfSize = 0;
+  int windowLimit = MAX_LIBRARY_BOOKS;
+  bool backwards = false;
+  static bool shelfLess(const BookState& a, const BookState& b);
+  void considerEntry(BookState entry);
+  void loadBooks(int start = 0);
+  void selectGlobal(int index);
   void discoverBooks();
   bool hasUnsortedBooks();
   void loadDirectory();

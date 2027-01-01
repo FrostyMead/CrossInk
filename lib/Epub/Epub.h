@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "Epub/BookMetadataCache.h"
+#include "Epub/ZipLookupCache.h"
 #include "Epub/css/CssParser.h"
 
 class ZipFile;
@@ -82,6 +83,9 @@ class Epub {
   bool xLocationsLoaded = false;
   OpenFailure lastLoadFailure = OpenFailure::None;
   bool sourceSpineMapDeclared = false;
+  // Allocation-free central-directory cursor + 16-entry local-header cache so
+  // repeated EPUB item lookups avoid rescanning the ZIP directory from entry 0.
+  mutable epub_zip::ZipLookupCache zipLookupCache;
   enum class CssParseStatus : uint8_t {
     Failed,
     Partial,

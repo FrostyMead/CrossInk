@@ -36,6 +36,7 @@ struct PngContext {
 
   PixelCache cache;
   bool caching{false};
+  DirectPixelWriter pw;
 
   uint8_t* grayLineBuffer{nullptr};
 };
@@ -162,10 +163,14 @@ void convertLineToGray(const uint8_t* pPixels, uint8_t* grayLine, int width, int
         if (hasAlpha) {
           for (int x = 0; x < width; x++) {
             uint8_t idx = readPackedSample(pPixels, x, bitsPerSample);
-            uint8_t* p = &palette[idx * 3];
-            uint8_t gray = (uint8_t)((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
             uint8_t alpha = palette[768 + idx];
-            grayLine[x] = (uint8_t)((gray * alpha + 255 * (255 - alpha)) / 255);
+            if (alpha == 0) {
+              grayLine[x] = 255;
+            } else {
+              uint8_t* p = &palette[idx * 3];
+              uint8_t gray = (uint8_t)((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
+              grayLine[x] = (alpha == 255) ? gray : (uint8_t)((gray * alpha + 255 * (255 - alpha)) / 255);
+            }
           }
         } else {
           for (int x = 0; x < width; x++) {
@@ -185,16 +190,28 @@ void convertLineToGray(const uint8_t* pPixels, uint8_t* grayLine, int width, int
       for (int x = 0; x < width; x++) {
         uint8_t gray = pPixels[x * 2];
         uint8_t alpha = pPixels[x * 2 + 1];
-        grayLine[x] = (uint8_t)((gray * alpha + 255 * (255 - alpha)) / 255);
+        if (alpha == 255) {
+          grayLine[x] = gray;
+        } else if (alpha == 0) {
+          grayLine[x] = 255;
+        } else {
+          grayLine[x] = (uint8_t)((gray * alpha + 255 * (255 - alpha)) / 255);
+        }
       }
       break;
 
     case PNG_PIXEL_TRUECOLOR_ALPHA:
       for (int x = 0; x < width; x++) {
         const uint8_t* p = &pPixels[x * 4];
-        uint8_t gray = (uint8_t)((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
         uint8_t alpha = p[3];
-        grayLine[x] = (uint8_t)((gray * alpha + 255 * (255 - alpha)) / 255);
+        if (alpha == 255) {
+          grayLine[x] = (uint8_t)((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
+        } else if (alpha == 0) {
+          grayLine[x] = 255;
+        } else {
+          uint8_t gray = (uint8_t)((p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8);
+          grayLine[x] = (uint8_t)((gray * alpha + 255 * (255 - alpha)) / 255);
+        }
       }
       break;
 
@@ -235,26 +252,26 @@ int pngDrawCallback(PNGDRAW* pDraw) {
   int outXBase = ctx->config->x;
   int screenWidth = ctx->screenWidth;
   bool useDithering = ctx->config->useDithering;
+  DirectPixelWriter& pw = ctx->pw;
 
-  // Pre-compute orientation and render-mode state once per callback.
-  DirectPixelWriter pw;
-  pw.init(*ctx->renderer);
+  int dstXStart = (outXBase < 0) ? -outXBase : 0;
+  int dstXEnd = dstWidth;
+  if (outXBase + dstXEnd > screenWidth) dstXEnd = screenWidth - outXBase;
+  if (dstXStart >= dstXEnd) return 1;
 
   for (int dstY = firstDstY; dstY < endDstY; dstY++) {
     ctx->lastDstY = dstY;
     int outY = ctx->config->y + dstY;
-    if (outY >= ctx->screenHeight) continue;
+    if (outY < 0 || outY >= ctx->screenHeight) continue;
 
     pw.beginRow(outY);
 
-    // The cache streams to disk one row at a time. Flushing rows below this one
-    // (PNGdec delivers scanlines top to bottom) repositions the single-row band.
-    // A flush failure stops caching for the rest of the decode so we never write
-    // past the band buffer; finalize() then drops the partial file.
+    // Batch cached rows across the band buffer (MIN_BAND_ROWS=16) so SD writes
+    // happen once per band instead of once per scanline.
     bool caching = ctx->caching;
     DirectCacheWriter cw;
     if (caching) {
-      if (!ctx->cache.advanceTo(dstY)) {
+      if (!ctx->cache.ensureRange(dstY, dstY + 1)) {
         caching = false;
         ctx->caching = false;
       } else {
@@ -263,14 +280,10 @@ int pngDrawCallback(PNGDRAW* pDraw) {
       }
     }
 
-    int srcX = 0;
-    int error = 0;
-
-    for (int dstX = 0; dstX < dstWidth; dstX++) {
-      int outX = outXBase + dstX;
-      if (outX >= 0 && outX < screenWidth) {
-        uint8_t gray = ctx->grayLineBuffer[srcX];
-
+    if (srcWidth == dstWidth) {
+      for (int dstX = dstXStart; dstX < dstXEnd; dstX++) {
+        const int outX = outXBase + dstX;
+        const uint8_t gray = ctx->grayLineBuffer[dstX];
         uint8_t ditheredGray;
         if (useDithering) {
           ditheredGray = applyBayerDither4Level(gray, outX, outY);
@@ -281,6 +294,30 @@ int pngDrawCallback(PNGDRAW* pDraw) {
         pw.writePixel(outX, ditheredGray);
         if (caching) cw.writePixel(outX, ditheredGray);
       }
+      continue;
+    }
+
+    int srcX = 0;
+    int error = 0;
+    if (dstXStart > 0) {
+      const int64_t totalStep = static_cast<int64_t>(dstXStart) * srcWidth;
+      srcX = static_cast<int>(totalStep / dstWidth);
+      error = static_cast<int>(totalStep % dstWidth);
+    }
+
+    for (int dstX = dstXStart; dstX < dstXEnd; dstX++) {
+      const int outX = outXBase + dstX;
+      uint8_t gray = ctx->grayLineBuffer[srcX];
+
+      uint8_t ditheredGray;
+      if (useDithering) {
+        ditheredGray = applyBayerDither4Level(gray, outX, outY);
+      } else {
+        ditheredGray = gray / 85;
+        if (ditheredGray > 3) ditheredGray = 3;
+      }
+      pw.writePixel(outX, ditheredGray);
+      if (caching) cw.writePixel(outX, ditheredGray);
 
       // Bresenham-style stepping: advance srcX based on ratio srcWidth/dstWidth
       error += srcWidth;
@@ -436,6 +473,8 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
       ctx.caching = false;
     }
   }
+
+  ctx.pw.init(renderer);
 
   rc = png->decode(&ctx, 0);
 

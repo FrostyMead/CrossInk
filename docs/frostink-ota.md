@@ -31,6 +31,12 @@ An interrupted download, invalid digest, malformed image, failed validation,
 or interrupted inactive-slot write does not select that slot. The temporary SD
 file is removed after success or failure.
 
+## Quick update
+
+On the portal home page, **Check for updates** compares the connected reader with the latest public FrostInk release. The browser needs internet access. To install, leave File Transfer, open **Settings → System → Check for Updates** on the reader and connect to Wi-Fi. Confirm the version on the reader.
+
+From a checkout with GitHub CLI signed in, run `python scripts/frost_release.py` to preview the next patch above both the development version and existing releases. After committing and pushing the desired branch, add `--draft` to queue the existing build workflow. This replaces steps 1–3 below. Test the draft before publishing it.
+
 ## Publishing a release
 
 1. Push the exact tested FrostInk commit. Production releases should normally

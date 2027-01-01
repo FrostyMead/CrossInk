@@ -782,7 +782,21 @@ void CrossPointWebServer::handleDownload() const {
     filename = nameBuf;
   }
 
-  server->setContentLength(file.size());
+  // Let the library fetch ZIP directory and cover slices under the normal download path checks.
+  size_t remaining = file.size();
+  if (server->hasArg("offset") || server->hasArg("length")) {
+    const size_t offset = server->arg("offset").toInt();
+    const size_t length = server->arg("length").toInt();
+    if (!length || length > 4 * 1024 * 1024 || offset > remaining || length > remaining - offset ||
+        !file.seek(offset)) {
+      file.close();
+      server->send(416, "text/plain", "Invalid file slice");
+      return;
+    }
+    remaining = length;
+    server->sendHeader("Cache-Control", "no-store");
+  }
+  server->setContentLength(remaining);
   server->sendHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
   server->send(200, contentType.c_str(), "");
 
@@ -791,10 +805,11 @@ void CrossPointWebServer::handleDownload() const {
   uint8_t buffer[chunkSize];
 
   bool downloadOk = true;
-  while (downloadOk && file.available()) {
-    int result = file.read(buffer, chunkSize);
+  while (downloadOk && remaining && file.available()) {
+    int result = file.read(buffer, remaining < chunkSize ? remaining : chunkSize);
     if (result <= 0) break;
     size_t bytesRead = static_cast<size_t>(result);
+    remaining -= bytesRead;
     size_t totalWritten = 0;
     while (totalWritten < bytesRead) {
       size_t wrote = client.write(buffer + totalWritten, bytesRead - totalWritten);

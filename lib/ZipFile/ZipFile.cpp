@@ -765,29 +765,33 @@ bool ZipFile::readFileToStream(const char* filename, Print& out, const size_t ch
   const long fileOffset = getDataOffset(fileStat);
   if (fileOffset < 0) return false;
 
-  file.seek(fileOffset);
+  return streamEntry(file, fileStat, static_cast<uint32_t>(fileOffset), out, chunkSize, allowEarlyStop);
+}
+
+bool ZipFile::streamEntry(HalFile& file, const FileStatSlim& fileStat, const uint32_t offset, Print& out,
+                          const size_t chunkSize, const bool allowEarlyStop) {
+  if (chunkSize == 0 || !file.seek(offset)) return false;
   const auto deflatedDataSize = fileStat.compressedSize;
   const auto inflatedDataSize = fileStat.uncompressedSize;
 
   if (fileStat.method == ZIP_METHOD_STORED) {
-    // no deflation, just read content
-    const auto buffer = static_cast<uint8_t*>(malloc(chunkSize));
+    // PNG dimension probes fit on the stack. Larger transfers reuse one buffer.
+    uint8_t probe[64];
+    auto owned = chunkSize > sizeof(probe) ? makeUniqueNoThrow<uint8_t[]>(chunkSize) : nullptr;
+    uint8_t* buffer = chunkSize > sizeof(probe) ? owned.get() : probe;
     if (!buffer) {
-      LOG_ERR("ZIP", "Failed to allocate memory for buffer");
+      LOG_ERR("ZIP", "Could not allocate stored entry buffer");
       return false;
     }
-
     size_t remaining = inflatedDataSize;
     while (remaining > 0) {
       const size_t dataRead = file.read(buffer, remaining < chunkSize ? remaining : chunkSize);
       if (dataRead == 0) {
         LOG_ERR("ZIP", "Could not read more bytes");
-        free(buffer);
         return false;
       }
 
       if (out.write(buffer, dataRead) != dataRead) {
-        free(buffer);
         if (allowEarlyStop) return true;
         LOG_ERR("ZIP", "Failed to write all output bytes to stream");
         return false;
@@ -795,7 +799,6 @@ bool ZipFile::readFileToStream(const char* filename, Print& out, const size_t ch
       remaining -= dataRead;
     }
 
-    free(buffer);
     return true;
   }
 

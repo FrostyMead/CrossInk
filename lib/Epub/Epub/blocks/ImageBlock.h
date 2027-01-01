@@ -19,6 +19,12 @@ class ImageBlock final : public Block {
   bool hasValidCache() const;
   bool needsDecode() const;
   void renderPlaceholder(GfxRenderer& renderer, int x, int y, bool foregroundBlack) const;
+  // Streams a cached .pxc image directly into both LSB and MSB grayscale planes
+  // using caller-provided strip buffers. Opens the cache file once and clamps
+  // to each strip in both portrait and landscape orientations. Returns false if
+  // no valid cache exists or I/O fails so the caller can fall back safely.
+  bool streamCachedGrayscale(GfxRenderer& renderer, int x, int y, uint8_t* lsbBuf, uint8_t* msbBuf,
+                             int stripHeightRows) const;
   static void clearSessionRenderFailures();
 
   // The section builder only reads image headers. The reader supplies this

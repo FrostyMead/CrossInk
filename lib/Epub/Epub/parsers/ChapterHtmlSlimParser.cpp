@@ -1917,11 +1917,14 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
 
               // Read just enough compressed data to find dimensions. The full
               // image remains inside the EPUB until its page is first rendered.
+              // PNG signature + IHDR fit within 24 bytes, so a 64-byte chunk avoids
+              // heap allocation and extra SD sector reads on stored PNGs.
               ImageDimensions dims = {0, 0};
               ImageDimsProbe headerProbe;
-              bool gotDimensions =
-                  self->epub->readItemContentsToStream(resolvedPath, headerProbe, 1024, /*allowEarlyStop=*/true) &&
-                  headerProbe.getDimensions(dims);
+              const size_t probeChunkSize = FsHelpers::hasPngExtension(resolvedPath) ? 64U : 1024U;
+              bool gotDimensions = self->epub->readItemContentsToStream(resolvedPath, headerProbe, probeChunkSize,
+                                                                        /*allowEarlyStop=*/true) &&
+                                   headerProbe.getDimensions(dims);
               std::string sourcePath;
               if (gotDimensions) {
                 sourcePath = resolvedPath;

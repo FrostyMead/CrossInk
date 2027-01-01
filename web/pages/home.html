@@ -1,23 +1,23 @@
-<div class="card">
-      <h2>Device Status</h2>
-      <div class="info-row">
-        <span class="label">Serial #</span>
-        <span class="value" id="serial"></span>
-      </div>
-      <div class="info-row">
-        <span class="label">Version</span>
-        <span class="value" id="version"></span>
-      </div>
-      <div class="info-row">
-        <span class="label">WiFi Status</span>
-        <span class="status">Connected</span>
-      </div>
-      <div class="info-row">
-        <span class="label">IP Address</span>
-        <span class="value" id="ip-address"></span>
-      </div>
-      <div class="info-row">
-        <span class="label">Free Memory</span>
-        <span class="value" id="free-heap"></span>
-      </div>
-    </div>
+<div class="welcome"><h1>Send to your reader</h1><span id="connection" role="status">Connecting…</span></div>
+<section class="shelves" aria-label="Transfer to a shelf">
+  <article>
+    <svg viewBox="0 0 80 64" aria-hidden="true"><path d="M5 12Q22 6 40 17Q58 6 75 12V53Q57 47 40 58Q23 47 5 53Z M40 17V58 M14 23L30 25 M14 31L30 33 M50 25L66 23 M50 33L66 31"/></svg>
+    <h2>Books</h2><p>Send one book or a stack of EPUB, TXT and XTC files.</p>
+    <div><a class="send" href="/files?path=/Books&amp;add=book">Add books</a><a href="/files?path=/Books">Browse books</a></div>
+  </article>
+  <article>
+    <svg viewBox="0 0 80 64" aria-hidden="true"><path d="M9 5H71V59H9Z M9 33L71 25 M40 5L34 30 M48 28L56 59 M19 47L30 40 M28 51L38 43 M53 18L60 12"/></svg>
+    <h2>Manga</h2><p>Turn CBZ, ZIP, comic EPUB or images into panels for your screen.</p>
+    <div><a class="send" href="/files?path=/Comics&amp;add=manga">Add manga</a><a href="/files?path=/Comics">Browse comics</a></div>
+  </article>
+</section>
+<section class="updates">
+  <div><h2>FrostInk <span id="version"></span></h2>
+  <p id="updateStatus" role="status">Check for releases from <a href="https://github.com/FrostyMead/CrossInk/releases/latest" target="_blank" rel="noopener">FrostyMead/CrossInk</a>.</p></div>
+  <button id="checkRelease" disabled>Check for updates</button>
+</section>
+<details><summary>Device details</summary>
+  <div class="info-row"><span>Serial number</span><span id="serial"></span></div>
+  <div class="info-row"><span>IP address</span><span id="ip-address"></span></div>
+  <div class="info-row"><span>Free memory</span><span id="free-heap"></span></div>
+</details>

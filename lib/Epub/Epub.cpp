@@ -1181,13 +1181,28 @@ uint8_t* Epub::readItemContentsToBytes(const std::string& itemHref, size_t* size
 
 bool Epub::readItemContentsToStream(const std::string& itemHref, Print& out, const size_t chunkSize,
                                     const bool allowEarlyStop) const {
-  if (itemHref.empty()) {
+  if (itemHref.empty() || chunkSize == 0) {
     LOG_DBG("EBP", "Failed to read item, empty href");
     return false;
   }
 
   const std::string path = FsHelpers::normalisePath(itemHref);
-  return ZipFile(filepath).readFileToStream(path.c_str(), out, chunkSize, allowEarlyStop);
+  HalFile zipFile;
+  if (!Storage.openFileForRead("EBP", filepath, zipFile)) {
+    return false;
+  }
+
+  epub_zip::CachedEntry entry;
+  uint32_t dataOffset = 0;
+  if (!zipLookupCache.lookup(zipFile, path.data(), path.size(), entry, dataOffset)) {
+    zipFile.close();
+    // Preserve the original ZIP reader for any unsupported directory layout.
+    return ZipFile(filepath).readFileToStream(path.c_str(), out, chunkSize, allowEarlyStop);
+  }
+  const ZipFile::FileStatSlim stat{entry.method, entry.compressedSize, entry.uncompressedSize, entry.localHeaderOffset};
+  const bool success = ZipFile::streamEntry(zipFile, stat, dataOffset, out, chunkSize, allowEarlyStop);
+  zipFile.close();
+  return success;
 }
 
 bool Epub::extractItemToFile(const std::string& itemHref, const std::string& destPath) const {
@@ -1217,7 +1232,22 @@ std::unique_ptr<ZipFileStreamReader> Epub::openItemContentsStream(const std::str
 }
 
 bool Epub::getItemSize(const std::string& itemHref, size_t* size) const {
+  if (!size) {
+    return false;
+  }
   const std::string path = FsHelpers::normalisePath(itemHref);
+  HalFile zipFile;
+  if (!Storage.openFileForRead("EBP", filepath, zipFile)) {
+    return false;
+  }
+  epub_zip::CachedEntry entry;
+  uint32_t dataOffset = 0;
+  const bool found = zipLookupCache.lookup(zipFile, path.data(), path.size(), entry, dataOffset);
+  zipFile.close();
+  if (found) {
+    *size = static_cast<size_t>(entry.uncompressedSize);
+    return true;
+  }
   return ZipFile(filepath).getInflatedFileSize(path.c_str(), size);
 }
 

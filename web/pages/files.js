@@ -1,5 +1,5 @@
 // get current path from query parameter
-const currentPath = decodeURIComponent(new URLSearchParams(window.location.search).get("path") || "/");
+const currentPath = new URLSearchParams(window.location.search).get("path") || "/";
 
 if (currentPath !== "/") {
   const leaf = currentPath.split("/").filter(Boolean).pop();
@@ -90,6 +90,21 @@ function formatFileSize(bytes) {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)).toLocaleString() + " " + sizes[i];
 }
 
+async function ensureShelf(path) {
+  if (path !== "/Books" && path !== "/Comics") return;
+  const root = await fetch("/api/files?path=%2F&_=" + Date.now());
+  if (!root.ok) throw new Error("Cannot read SD card");
+  const name = path.slice(1);
+  const match = (await root.json()).find(entry => entry.name.toLowerCase() === name.toLowerCase());
+  if (match?.isDirectory) return;
+  if (match) throw new Error(path + " is a file");
+  const form = new FormData();
+  form.append("name", name);
+  form.append("path", "/");
+  const response = await fetch("/mkdir", { method: "POST", body: form });
+  if (!response.ok) throw new Error("Cannot create " + path);
+}
+
 async function hydrate() {
   // Fetch CrossInk version
   fetchVersion();
@@ -135,6 +150,7 @@ async function hydrate() {
 
   let files = [];
   try {
+    await ensureShelf(currentPath);
     const response = await fetch("/api/files?path=" + encodeURIComponent(currentPath) + "&_=" + Date.now());
     if (!response.ok) {
       throw new Error("Failed to load files: " + response.status + " " + response.statusText);
@@ -142,10 +158,16 @@ async function hydrate() {
     files = await response.json();
   } catch (e) {
     console.error(e);
-    fileTable.innerHTML = '<div class="no-files">An error occurred while loading the files</div>';
+    fileTable.innerHTML = '<div class="no-files">Cannot open this folder. Check the SD card and reload.</div>';
     return;
   }
 
+  const add = new URLSearchParams(location.search).get("add");
+  if ((add === "book" && currentPath === "/Books") || (add === "manga" && currentPath === "/Comics")) {
+    history.replaceState(null, "", "/files?path=" + encodeURIComponent(currentPath));
+    if (add === "book") openUploadModal();
+    else openMangaOptimizer();
+  }
   let folderCount = 0;
   let totalSize = 0;
   files.forEach((file) => {
@@ -159,6 +181,7 @@ async function hydrate() {
   document.getElementById("folder-summary").innerHTML =
     `${folderCount} ${folderLabel}, ${fileCount} ${fileLabel}, ${formatFileSize(totalSize)}`;
 
+  setupBookshelf(files, !add);
   if (files.length === 0) {
     fileTable.innerHTML = '<div class="no-files">This folder is empty</div>';
   } else {
@@ -1642,6 +1665,7 @@ function applyDeviceTarget() {
   ACTIVE_DEVICE = resolved;
   MAX_WIDTH = profile.width;
   MAX_HEIGHT = profile.height;
+  syncMangaDisplay();
 
   const summary = document.getElementById("convertSizeSummary");
   if (summary) {
@@ -5324,9 +5348,20 @@ function confirmMove() {
 // ============================================================================
 // Frost Manga Lab — browser-side EPUB/CBZ/image conversion to guided-panel EPUB.
 // ============================================================================
-const MANGA_WIDTH = 480;
-const MANGA_HEIGHT = 800;
-const MANGA_ASSET_MAX_EDGE = 800;
+function syncMangaDisplay() {
+  const picker = document.getElementById("mangaDevice");
+  if (!picker) return;
+  picker.value = DEVICE_TARGET;
+  picker.options[0].textContent = "Auto (" + (DETECTED_DEVICE || DEFAULT_DEVICE) + ")";
+  const target = document.getElementById("mangaPreviewCanvas");
+  const landscape = document.getElementById("mangaPreviewOrientation").value === "landscape";
+  target.width = landscape ? MAX_HEIGHT : MAX_WIDTH;
+  target.height = landscape ? MAX_WIDTH : MAX_HEIGHT;
+  target.parentElement.style.setProperty("--preview-ratio", target.width + " / " + target.height);
+  target.parentElement.style.setProperty("--preview-width", (320 * target.width / MAX_HEIGHT) + "px");
+  refreshMangaPreview();
+}
+
 const MANGA_IMAGE_PATTERN = /\.(png|jpe?g|gif|webp|bmp)$/i;
 const MANGA_PRESETS = Object.freeze({
   manga: { gamma: 92, contrast: 24, sharpness: 55, dither: "threshold" },
@@ -5344,9 +5379,18 @@ let mangaPreviewSegmentIndex = 0;
 let mangaPreviewSegmentCount = 1;
 let mangaSourceKind = "images";
 
+function addMangaHere() {
+  if (currentPath === "/" || currentPath === "/Books") {
+    location.assign("/files?path=/Comics&add=manga");
+    return;
+  }
+  openMangaOptimizer();
+}
+
 function openMangaOptimizer() {
+  document.getElementById("mangaDestination").textContent = currentPath;
+  syncMangaDisplay();
   document.getElementById("mangaOptimizerModal").classList.add("open");
-  if (mangaPages.length) refreshMangaPreview();
 }
 
 function releaseMangaPages() {
@@ -5619,6 +5663,7 @@ function updateMangaToneControls() {
 
 function currentMangaOptions() {
   return {
+    maxEdge: MAX_HEIGHT,
     rtl: document.getElementById("mangaDirection").value === "rtl",
     preset: document.getElementById("mangaPreset").value,
     dither: document.getElementById("mangaDither").value,
@@ -5968,7 +6013,7 @@ function renderMangaSegment(image, segment, options) {
   const sourceY = Math.max(0, Math.min(sourceHeight - 1, Math.floor(segment.y)));
   const sourceCropWidth = Math.max(1, Math.min(sourceWidth - sourceX, Math.ceil(segment.width)));
   const sourceCropHeight = Math.max(1, Math.min(sourceHeight - sourceY, Math.ceil(segment.height)));
-  let scale = Math.min(MANGA_ASSET_MAX_EDGE / sourceCropWidth, MANGA_ASSET_MAX_EDGE / sourceCropHeight);
+  let scale = Math.min(options.maxEdge / sourceCropWidth, options.maxEdge / sourceCropHeight);
   if (!options.upscale) scale = Math.min(1, scale);
   let canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(sourceCropWidth * scale));
@@ -6036,10 +6081,7 @@ async function renderMangaPreview(generation) {
     const rendered = renderMangaSegment(source.image, segment, options);
     if (generation !== mangaPreviewGeneration) return;
     const target = document.getElementById("mangaPreviewCanvas");
-    const landscape = document.getElementById("mangaPreviewOrientation")?.value === "landscape";
-    target.width = landscape ? MANGA_HEIGHT : MANGA_WIDTH;
-    target.height = landscape ? MANGA_WIDTH : MANGA_HEIGHT;
-    target.closest(".x4-preview-shell")?.classList.toggle("landscape", landscape);
+
     const targetContext = target.getContext("2d");
     targetContext.fillStyle = "#fff";
     targetContext.fillRect(0, 0, target.width, target.height);
@@ -6232,6 +6274,10 @@ function updateMangaProgress(text, percent) {
 
 function setMangaBusy(busy, text = "Preparing…", percent = 0) {
   mangaBusy = busy;
+  document.querySelector(".manga-optimizer-mode").setAttribute("aria-busy", String(busy));
+  for (const id of ["mangaArchiveInput", "mangaFolderInput"]) {
+    document.getElementById(id).disabled = busy;
+  }
   document.getElementById("mangaOptimizerClose").classList.toggle("disabled", busy);
   document.getElementById("mangaDownloadBtn")?.toggleAttribute("disabled", busy);
   document.getElementById("mangaUploadBtn")?.toggleAttribute("disabled", busy);
@@ -6276,16 +6322,17 @@ async function buildMangaBook(action) {
       updateMangaProgress(`Built ${epubPages.length} guided EPUB pages · ${formatFileSize(blob.size)}`, 100);
       showNotification(`${filename} is ready`, "success");
     } else {
-      const file = new File([blob], filename, { type: "application/epub+zip" });
-      updateMangaProgress(`Uploading ${filename}…`, 88);
+      const uploadName = reserveAvailableUploadFilename(filename, await fetchExistingUploadNames());
+      const file = new File([blob], uploadName, { type: "application/epub+zip" });
+      updateMangaProgress(`Uploading ${uploadName}…`, 88);
       try {
-        await uploadFileWebSocket(file, (loaded, total) => updateMangaProgress(`Uploading ${filename}…`, 88 + loaded / total * 12));
+        await uploadFileWebSocket(file, (loaded, total) => updateMangaProgress(`Uploading ${uploadName}…`, 88 + loaded / total * 12));
       } catch (websocketError) {
         console.warn("Manga WebSocket upload failed, using HTTP:", websocketError);
-        await uploadFileHTTP(file, (loaded, total) => updateMangaProgress(`Uploading ${filename}…`, 88 + loaded / total * 12));
+        await uploadFileHTTP(file, (loaded, total) => updateMangaProgress(`Uploading ${uploadName}…`, 88 + loaded / total * 12));
       }
       updateMangaProgress(`Uploaded ${epubPages.length} guided EPUB pages to ${currentPath}`, 100);
-      showNotification(`${filename} uploaded to your X4`, "success");
+      showNotification(`${uploadName} uploaded to ${currentPath}`, "success");
       setTimeout(() => window.location.reload(), 900);
     }
   } catch (error) {
@@ -6295,4 +6342,193 @@ async function buildMangaBook(action) {
     setMangaBusy(false);
   }
 }
+const archiveZone = document.getElementById("mangaArchiveInput").closest("label");
+archiveZone.addEventListener("dragover", event => event.preventDefault());
+archiveZone.addEventListener("drop", event => {
+  event.preventDefault();
+  if (mangaBusy) return;
+  const files = event.dataTransfer.files;
+  if (files.length !== 1) return showNotification("Drop one comic archive at a time", "error");
+  loadMangaArchive(files[0]);
+});
 hydrate();
+
+// Read only the ZIP index, package metadata and selected image. Never fetch a whole volume for a preview.
+async function readShelfCover(path, size, setDetails) {
+  async function slice(offset, length) {
+    if (offset < 0 || length < 1 || length > 4194304 || offset + length > size) throw Error("Invalid slice");
+    const res = await fetch(downloadUrl(path) + "&offset=" + offset + "&length=" + length);
+    if (!res.ok || Number(res.headers.get("content-length")) !== length) {
+      await res.body?.cancel();
+      throw Error("Slice unavailable");
+    }
+    return new DataView(await res.arrayBuffer());
+  }
+  const decoder = new TextDecoder();
+  let end = await slice(size - 22, 22);
+  if (end.getUint32(0, true) !== 0x06054b50) {
+    // ZIP comments can move the directory footer up to 65535 bytes back.
+    const length = Math.min(size, 65535 + 22);
+    const tail = await slice(size - length, length);
+    let pos = length - 22;
+    while (pos >= 0 && (tail.getUint32(pos, true) !== 0x06054b50 ||
+        pos + 22 + tail.getUint16(pos + 20, true) !== length)) pos--;
+    if (pos < 0) throw Error("Unsupported ZIP footer");
+    end = new DataView(tail.buffer, pos, 22);
+  }
+  const index = await slice(end.getUint32(16, true), end.getUint32(12, true));
+  const entries = new Map();
+  for (let i = 0; i < index.byteLength;) {
+    if (index.getUint32(i, true) !== 0x02014b50) throw Error("Invalid ZIP index");
+    const n = index.getUint16(i + 28, true);
+    const name = decoder.decode(new Uint8Array(index.buffer, i + 46, n));
+    entries.set(name, i);
+    i += 46 + n + index.getUint16(i + 30, true) + index.getUint16(i + 32, true);
+  }
+  async function extract(name, limit) {
+    const i = entries.get(name);
+    if (i === undefined) throw Error("Missing ZIP entry");
+    const offset = index.getUint32(i + 42, true);
+    const length = index.getUint32(i + 20, true);
+    const expected = index.getUint32(i + 24, true);
+    const method = index.getUint16(i + 10, true);
+    if (expected > limit || length > limit || ![0,8].includes(method)) throw Error("Unsupported entry");
+    const header = await slice(offset, 30);
+    const data = await slice(offset + 30 + header.getUint16(26,true) + header.getUint16(28,true), length);
+    if (!method) return new Blob([data]);
+    const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    const reader = stream.getReader();
+    const parts = [];
+    let count = 0;
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      count += value.length;
+      if (count > expected) {
+        await reader.cancel();
+        throw Error("Oversize entry");
+      }
+      parts.push(value);
+    }
+    return new Blob(parts);
+  }
+  const names = [...entries.keys()];
+  const images = names.filter(n => /\.(png|jpe?g|webp|gif|bmp)$/i.test(n) && !n.startsWith("__MACOSX/"));
+  let cover;
+  const opf = names.find(n => /\.opf$/i.test(n));
+  if (opf) {
+    const xml = await (await extract(opf, 1048576)).text();
+    const doc = new DOMParser().parseFromString(xml, "application/xml");
+    const tags = name => [...doc.getElementsByTagNameNS("*", name)];
+    setDetails(tags("title")[0]?.textContent.trim(), tags("creator")[0]?.textContent.trim());
+    const id = tags("meta").find(m => m.getAttribute("name") === "cover")?.getAttribute("content");
+    const item = tags("item").find(x => x.getAttribute("properties")?.split(/\s+/).includes("cover-image") ||
+      (id && x.getAttribute("id") === id));
+    const href = item?.getAttribute("href");
+    if (href) cover = decodeURIComponent(new URL(href, "https://book.invalid/" + opf).pathname.slice(1));
+  }
+  if (!images.includes(cover)) cover = images.find(n => /cover/i.test(n)) ||
+    images.sort((a,b) => a.localeCompare(b, undefined, {numeric:true}))[0];
+  return extract(cover, 4194304);
+}
+
+async function setupBookshelf(files, initial) {
+  const byId = id => document.getElementById(id);
+  const grid = byId("book-grid"), shelf = byId("book-shelf"), search = byId("find-book");
+  const folders = files.filter(f => f.isDirectory);
+  const fullPath = name => currentPath.replace(/\/$/, "") + "/" + name;
+  for (const folder of folders) {
+    const link = document.createElement("a");
+    link.href = "/files?path=" + encodeURIComponent(fullPath(folder.name));
+    link.textContent = folder.name + " /";
+    byId("shelf-folders").append(link);
+  }
+  // Combine the two transfer destinations on the landing page without scanning the SD card.
+  const library = [...files];
+  if (currentPath === "/") {
+    for (const folder of folders.filter(f => /^(books|comics)$/i.test(f.name))) {
+      const path = fullPath(folder.name);
+      try {
+        const response = await fetch("/api/files?path=" + encodeURIComponent(path) + "&_=" + Date.now());
+        if (!response.ok) throw Error("Cannot read shelf");
+        for (const file of await response.json()) library.push({...file, folder: path});
+      } catch {
+        showNotification("Could not load " + folder.name, "warning");
+      }
+    }
+  }
+  const books = library.filter(f => !f.isDirectory && /\.(epub|cbz|txt|xtch?)$/i.test(f.name))
+    .sort((a,b) => a.name.localeCompare(b.name, undefined, {numeric:true}));
+  function filter() {
+    const query = search.value.trim().toLowerCase();
+    let count = 0;
+    for (const card of grid.children) {
+      card.hidden = !(card.title + " " + card.textContent).toLowerCase().includes(query);
+      if (!card.hidden) count++;
+    }
+    byId("shelf-count").textContent = !books.length ? "No books here yet. Open a folder or upload a book." :
+      count ? count + (count === 1 ? " title" : " titles") : "No matching books";
+  }
+  search.oninput = filter;
+  let queue = Promise.resolve();
+  const observer = new IntersectionObserver(events => {
+    for (const event of events) {
+      if (!event.isIntersecting) continue;
+      const card = event.target;
+      observer.unobserve(card);
+      queue = queue.then(async () => {
+        const bounds = card.getBoundingClientRect();
+        if (shelf.hidden || card.hidden || bounds.bottom < 0 || bounds.top > innerHeight) {
+          observer.observe(card);
+          return;
+        }
+        const blob = await readShelfCover(card.downloadPath, card.bookSize, (title, author) => {
+          if (title) card.querySelector("strong").textContent = title;
+          if (author) card.querySelector("small").textContent = author;
+          if (search.value) filter();
+        });
+        const img = new Image();
+        img.alt = "";
+        img.src = URL.createObjectURL(blob);
+        try {
+          await img.decode();
+          // Keep only a thumbnail after decoding each full resolution cover.
+          const thumb = document.createElement("canvas");
+          const scale = Math.min(1, 360 / img.naturalWidth, 540 / img.naturalHeight);
+          thumb.width = Math.max(1, Math.round(img.naturalWidth * scale));
+          thumb.height = Math.max(1, Math.round(img.naturalHeight * scale));
+          thumb.getContext("2d").drawImage(img, 0, 0, thumb.width, thumb.height);
+          const preview = new Image();
+          preview.alt = "";
+          preview.src = thumb.toDataURL("image/jpeg", 0.84);
+          card.firstElementChild.replaceChildren(preview);
+        } finally { URL.revokeObjectURL(img.src); }
+      }).catch(() => {}); // Keep the typeset cover for unsupported or missing artwork.
+    }
+  });
+  for (const book of books) {
+    const card = document.createElement("a");
+    card.downloadPath = book.folder ? book.folder + "/" + book.name : fullPath(book.name);
+    card.bookSize = book.size;
+    card.href = downloadUrl(card.downloadPath);
+    card.download = book.name;
+    card.title = "Download " + book.name;
+    const title = book.name.replace(/\.[^.]+$/, "").replaceAll("_"," ");
+    card.innerHTML = "<span><b></b></span><strong></strong><small></small>";
+    card.querySelector("b").textContent = card.querySelector("strong").textContent = title;
+    card.querySelector("small").textContent = book.name.split(".").pop().toUpperCase() + " · " + formatFileSize(book.size);
+    grid.append(card);
+    if (/\.(epub|cbz)$/i.test(book.name)) observer.observe(card);
+  }
+  function show(covers) {
+    byId("file-table").hidden = covers;
+    document.querySelector(".delete-action-btn").hidden = covers;
+    shelf.hidden = search.hidden = !covers;
+    byId("show-covers").setAttribute("aria-pressed", String(covers));
+    byId("show-list").setAttribute("aria-pressed", String(!covers));
+  }
+  byId("show-covers").onclick = () => show(true);
+  byId("show-list").onclick = () => show(false);
+  filter();
+  show(initial && (books.length > 0 || /^\/(Books|Comics)(\/|$)/i.test(currentPath)));
+}

@@ -781,6 +781,89 @@ bool runTiledGrayscalePass(GfxRenderer& renderer, const Page& page, const int fo
     renderer.waitRefreshComplete();
   }
 
+  // Fast path for single-image pages (e.g. guided manga panels, covers, full-page
+  // art): stream the .pxc cache once per strip into both LSB and MSB planes at the
+  // same time, using an orientation-aware adaptive strip height. In Portrait this
+  // cuts .pxc reads from 14x down to 1x-4x; in Landscape it reads .pxc 1.0x total.
+  if (needsImageGrayscale && !needsTextGrayscale) {
+    if (const PageImage* singleImage = page.getSingleImage()) {
+      const bool portraitOrientation = renderer.getOrientation() == GfxRenderer::Portrait ||
+                                       renderer.getOrientation() == GfxRenderer::PortraitInverted;
+      std::unique_ptr<uint8_t[]> ownedLsbBuf;
+      std::unique_ptr<uint8_t[]> ownedMsbBuf;
+      uint8_t* lsbPtr = nullptr;
+      uint8_t* msbPtr = nullptr;
+      int chosenStripRows = 0;
+
+      if (portraitOrientation) {
+        // Larger strip heights reduce full-file .pxc passes in Portrait where each
+        // strip slices columns across all rows. Keep generous C3 heap reserves for
+        // the 4 KB .pxc row buffer and system headroom.
+        constexpr size_t DUAL_STRIP_FREE_HEAP_RESERVE = 32 * 1024;
+        constexpr size_t DUAL_STRIP_MAX_ALLOC_RESERVE = 12 * 1024;
+        constexpr int CANDIDATE_STRIP_COUNTS[] = {1, 2, 3, 4};
+        for (const int stripCount : CANDIDATE_STRIP_COUNTS) {
+          const int candidateRows = (displayHeight + stripCount - 1) / stripCount;
+          const size_t perPlaneBytes = static_cast<size_t>(candidateRows) * static_cast<size_t>(displayWidthBytes);
+          const size_t totalBytes = perPlaneBytes * 2U;
+          if (ESP.getFreeHeap() < totalBytes + DUAL_STRIP_FREE_HEAP_RESERVE ||
+              ESP.getMaxAllocHeap() < perPlaneBytes + DUAL_STRIP_MAX_ALLOC_RESERVE) {
+            continue;
+          }
+          auto lsbTry = makeUniqueNoThrow<uint8_t[]>(perPlaneBytes);
+          if (!lsbTry) {
+            continue;
+          }
+          if (ESP.getFreeHeap() < perPlaneBytes + DUAL_STRIP_FREE_HEAP_RESERVE ||
+              ESP.getMaxAllocHeap() < perPlaneBytes + DUAL_STRIP_MAX_ALLOC_RESERVE) {
+            continue;
+          }
+          auto msbTry = makeUniqueNoThrow<uint8_t[]>(perPlaneBytes);
+          if (!msbTry) {
+            continue;
+          }
+          ownedLsbBuf = std::move(lsbTry);
+          ownedMsbBuf = std::move(msbTry);
+          lsbPtr = ownedLsbBuf.get();
+          msbPtr = ownedMsbBuf.get();
+          chosenStripRows = candidateRows;
+          break;
+        }
+      }
+
+      const size_t defaultStripBytes = static_cast<size_t>(displayWidthBytes) * GRAYSCALE_STRIP_ROWS;
+      if (!lsbPtr && scratch && scratchSize >= defaultStripBytes) {
+        constexpr size_t SMALL_STRIP_FREE_HEAP_RESERVE = 16 * 1024;
+        if (ESP.getFreeHeap() >= defaultStripBytes + SMALL_STRIP_FREE_HEAP_RESERVE) {
+          ownedMsbBuf = makeUniqueNoThrow<uint8_t[]>(defaultStripBytes);
+        }
+        if (ownedMsbBuf) {
+          lsbPtr = scratch;
+          msbPtr = ownedMsbBuf.get();
+          chosenStripRows = GRAYSCALE_STRIP_ROWS;
+        } else if (GRAYSCALE_STRIP_ROWS >= 2) {
+          const int halfRows = GRAYSCALE_STRIP_ROWS / 2;
+          const size_t halfBytes = static_cast<size_t>(displayWidthBytes) * static_cast<size_t>(halfRows);
+          if (scratchSize >= halfBytes * 2U) {
+            lsbPtr = scratch;
+            msbPtr = scratch + halfBytes;
+            chosenStripRows = halfRows;
+          }
+        }
+      }
+
+      if (lsbPtr && msbPtr && chosenStripRows > 0 &&
+          singleImage->getImageBlock().streamCachedGrayscale(renderer, singleImage->xPos + marginLeft,
+                                                             singleImage->yPos + marginTop, lsbPtr, msbPtr,
+                                                             chosenStripRows)) {
+        renderer.setRenderMode(GfxRenderer::BW);
+        renderer.displayGrayBuffer();
+        renderer.cleanupGrayscaleWithFrameBuffer();
+        return true;
+      }
+    }
+  }
+
   const size_t requiredScratchSize = static_cast<size_t>(displayWidthBytes) * GRAYSCALE_STRIP_ROWS;
   if (!scratch || scratchSize < requiredScratchSize) {
     if (asyncRefreshPending) {
@@ -5749,8 +5832,8 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
   int16_t singleImageY = 0;
   int16_t singleImageWidth = 0;
   int16_t singleImageHeight = 0;
-  if (page->hasSingleImageOnly() &&
-      page->getImageBoundingBox(singleImageX, singleImageY, singleImageWidth, singleImageHeight)) {
+  const bool singleImageOnly = page->hasSingleImageOnly();
+  if (singleImageOnly && page->getImageBoundingBox(singleImageX, singleImageY, singleImageWidth, singleImageHeight)) {
     const int contentHeight = renderer.getScreenHeight() - orientedMarginTop - orientedMarginBottom;
     if (singleImageHeight > 0 && singleImageHeight < contentHeight) {
       pageRenderTop += (contentHeight - singleImageHeight) / 2 - singleImageY;
@@ -5758,11 +5841,14 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
   }
   // Optical ink weight only remaps 2-bit glyph coverage; it does not alter metrics.
   renderer.setTextInkWeight(SETTINGS.readerInkWeight);
-  // Font prewarm: scan pass accumulates text, then prewarm, then real render
-  auto* fcm = renderer.getFontCacheManager();
-  auto scope = fcm->createPrewarmScope();
-  page->renderText(renderer, fontId, orientedMarginLeft, pageRenderTop);  // scan pass
-  scope.endScanAndPrewarm();
+  // Font prewarm: scan pass accumulates text, then prewarm, then real render.
+  // Standalone image pages contain no text elements to scan.
+  if (!singleImageOnly) {
+    auto* fcm = renderer.getFontCacheManager();
+    auto scope = fcm->createPrewarmScope();
+    page->renderText(renderer, fontId, orientedMarginLeft, pageRenderTop);  // scan pass
+    scope.endScanAndPrewarm();
+  }
 
 #if CROSSINK_APP_CAP_TOUCH
   buildFootnoteTouchTargets(*page, fontId, pageRenderTop, orientedMarginLeft);
@@ -5772,7 +5858,7 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
   const bool pageHasImagesNeedingDecode = pageHasImages && page->hasImagesNeedingDecode();
   const bool foregroundBlack = ReaderUtils::readerForegroundBlack();
   const bool needsImageGrayscale = pageHasImages;
-  const bool needsTextGrayscale = SETTINGS.textAntiAliasing && foregroundBlack;
+  const bool needsTextGrayscale = SETTINGS.textAntiAliasing && foregroundBlack && !singleImageOnly;
   const bool needsAnyGrayscale = needsTextGrayscale || needsImageGrayscale;
   const bool tiledGrayscale = needsAnyGrayscale && renderer.supportsStripGrayscale();
   const bool overlapRefresh =
@@ -5803,42 +5889,63 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
     }
     finalizeBufferComposition();
   };
-  if (updatePanel && pageHasImagesNeedingDecode) {
-    page->renderWithImagePlaceholders(renderer, fontId, orientedMarginLeft, pageRenderTop, foregroundBlack);
-    finalizeBufferComposition();
-    renderStatusBar();
-    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
-    renderer.clearScreen(ReaderUtils::readerBackgroundColor());
-  }
-  composePageBuffer();
-  renderStatusBar();
-  if (pendingBookmarkFeedback) {
-    const char* msg = tr(STR_BOOKMARK_ADDED);
-    switch (bookmarkFeedbackType) {
-      case BookmarkFeedbackType::Added:
-        msg = tr(STR_BOOKMARK_ADDED);
-        break;
-      case BookmarkFeedbackType::Removed:
-        msg = tr(STR_BOOKMARK_REMOVED);
-        break;
-      case BookmarkFeedbackType::LimitReached:
-        msg = tr(STR_BOOKMARK_LIMIT_REACHED);
-        break;
+
+  const auto drawPendingToasts = [&]() {
+    if (pendingBookmarkFeedback) {
+      const char* msg = tr(STR_BOOKMARK_ADDED);
+      switch (bookmarkFeedbackType) {
+        case BookmarkFeedbackType::Added:
+          msg = tr(STR_BOOKMARK_ADDED);
+          break;
+        case BookmarkFeedbackType::Removed:
+          msg = tr(STR_BOOKMARK_REMOVED);
+          break;
+        case BookmarkFeedbackType::LimitReached:
+          msg = tr(STR_BOOKMARK_LIMIT_REACHED);
+          break;
+      }
+      drawToastBuffer(renderer, msg);
     }
-    drawToastBuffer(renderer, msg);
-  }
-  if (pendingCompletedFeedback) {
-    const char* msg = completedFeedbackIsFinished ? tr(STR_MARKED_FINISHED) : tr(STR_MARKED_UNFINISHED);
-    drawToastBuffer(renderer, msg);
-  }
-  if (pendingTiltPageTurnFeedback) {
-    const char* msg = tiltPageTurnFeedbackEnabled ? tr(STR_TILT_TO_TURN_ON) : tr(STR_TILT_TO_TURN_OFF);
-    drawToastBuffer(renderer, msg);
-  }
-  if (pendingSafeModeToast) {
-    drawRenderModeToastBuffer(tr(STR_SAFE_MODE));
-  } else if (pendingRenderModeToast) {
-    drawRenderModeToastBuffer(labelForRenderModeToast(normalizeRenderMode(renderModeToastMode)));
+    if (pendingCompletedFeedback) {
+      const char* msg = completedFeedbackIsFinished ? tr(STR_MARKED_FINISHED) : tr(STR_MARKED_UNFINISHED);
+      drawToastBuffer(renderer, msg);
+    }
+    if (pendingTiltPageTurnFeedback) {
+      const char* msg = tiltPageTurnFeedbackEnabled ? tr(STR_TILT_TO_TURN_ON) : tr(STR_TILT_TO_TURN_OFF);
+      drawToastBuffer(renderer, msg);
+    }
+    if (pendingSafeModeToast) {
+      drawRenderModeToastBuffer(tr(STR_SAFE_MODE));
+    } else if (pendingRenderModeToast) {
+      drawRenderModeToastBuffer(labelForRenderModeToast(normalizeRenderMode(renderModeToastMode)));
+    }
+  };
+
+  int16_t imgX = 0, imgY = 0, imgW = 0, imgH = 0;
+  const bool hasImageBox = pageHasImages && page->getImageBoundingBox(imgX, imgY, imgW, imgH);
+  // On cached image pages and standalone uncached image pages (e.g. guided manga
+  // panels), blank the image area FIRST and render/decode the image ONCE instead
+  // of drawing/decoding it only to erase it with fillRect() and re-read .pxc.
+  const bool blankImageBeforeCompose = updatePanel && hasImageBox && (!pageHasImagesNeedingDecode || singleImageOnly);
+
+  if (blankImageBeforeCompose) {
+    if (!singleImageOnly) {
+      page->renderText(renderer, fontId, orientedMarginLeft, pageRenderTop, foregroundBlack);
+      finalizeBufferComposition();
+    }
+    renderStatusBar();
+    drawPendingToasts();
+  } else {
+    if (updatePanel && pageHasImagesNeedingDecode) {
+      page->renderWithImagePlaceholders(renderer, fontId, orientedMarginLeft, pageRenderTop, foregroundBlack);
+      finalizeBufferComposition();
+      renderStatusBar();
+      renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+      renderer.clearScreen(ReaderUtils::readerBackgroundColor());
+    }
+    composePageBuffer();
+    renderStatusBar();
+    drawPendingToasts();
   }
   if (!updatePanel) {
     return;
@@ -5848,9 +5955,8 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
     // HALF_REFRESH sets particles too firmly for the grayscale LUT to adjust.
     // Instead, blank only the image area and do two fast refreshes.
     // Step 1: Display page with image area blanked (text appears, image area white)
-    // Step 2: Re-render with images and display again (images appear clean)
-    int16_t imgX, imgY, imgW, imgH;
-    if (page->getImageBoundingBox(imgX, imgY, imgW, imgH)) {
+    // Step 2: Render/restore images into the blanked area and display grayscale base
+    if (hasImageBox) {
       // Blank the image before any panel update so a pending clean pass does
       // not briefly show the decoded image before the final grayscale pass.
       renderer.fillRect(imgX + orientedMarginLeft, imgY + pageRenderTop, imgW, imgH, false);
@@ -5862,7 +5968,8 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int fo
       }
       renderer.displayBuffer(HalDisplay::FAST_REFRESH);
 
-      // Re-render page content to restore images into the blanked area
+      // Render page content into the blanked area (decodes directly on uncached
+      // standalone images, or reads .pxc once on cached pages).
       // Status bar is not re-rendered here to avoid reading stale dynamic values (e.g. battery %)
       composePageBuffer();
       // The restored image frame becomes the base for the grayscale image

@@ -2,6 +2,8 @@
 
 ### Added
 
+- The portal home page now opens book and manga transfers directly on their shelves, checks published FrostInk releases, and shows how to install them. Check for Updates is first in System settings.
+
 - Frost Clean EPUB optimization now normalizes hostile publisher styling and tunes inline artwork for the X4's four-shade display before upload.
 - Frost Manga Lab converts comic EPUB, CBZ, ZIP, or image folders into rotatable guided-panel EPUBs with manga/comic reading order, spread splitting, border trimming, and screen-aware tone presets.
 - Frost Manga Lab can follow fixed-layout comic EPUB spine order and conservatively turn gutter-separated artwork into guided panel pages, with an optional full-page overview and automatic whole-page fallback.
@@ -11,11 +13,16 @@
 
 ### Changed
 
+- Guided manga pages reuse ZIP lookups, batch cache writes and draw both grayscale planes together to reduce SD traffic. Single-image pages skip the initial placeholder flash.
+
 - Home now opens a cover-and-title Books shelf, while the full file browser lives under Settings > System.
 - Guided Manga output now uses tightly cropped EPUB panel images so the normal reader orientation and page controls remain available.
 - Guided Manga EPUBs now cache up to eight panel pages per section, avoiding an expensive EPUB section transition on every panel turn.
 
 ### Fixed
+
+- Books, Comics and Unsorted now page past 90 entries and keep Unsorted accessible on a full shelf. Shelves use natural path order so loading cover metadata cannot move a book between pages.
+- Manga Lab uses the selected or detected X3/X4 display for portrait and landscape previews and export resolution.
 
 - Books now discovers supported files transferred to the SD card without requiring them to be opened in Browse Files first.
 - Books keeps files outside the new library roots available through an Unsorted compatibility collection.

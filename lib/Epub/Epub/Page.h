@@ -193,11 +193,13 @@ class Page {
   // Standalone comic panels and full-page artwork should use the available
   // reader viewport rather than inheriting top-of-page text flow alignment.
   // Pages containing captions, rules, or any other content remain untouched.
-  bool hasSingleImageOnly() const {
-    bool foundImage = false;
+  bool hasSingleImageOnly() const { return getSingleImage() != nullptr; }
+
+  const PageImage* getSingleImage() const {
+    const PageImage* foundImage = nullptr;
     for (const auto& element : elements) {
-      if (!element || element->getTag() != TAG_PageImage || foundImage) return false;
-      foundImage = true;
+      if (!element || element->getTag() != TAG_PageImage || foundImage != nullptr) return nullptr;
+      foundImage = static_cast<const PageImage*>(element.get());
     }
     return foundImage;
   }

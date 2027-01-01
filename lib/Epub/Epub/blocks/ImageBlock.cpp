@@ -3,13 +3,16 @@
 #include <FontCacheManager.h>
 #include <GfxRenderer.h>
 #include <Logging.h>
+#include <Memory.h>
 #include <Serialization.h>
 
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 
-#include "Epub/converters/DirectPixelWriter.h"
 #include "Epub/converters/ImageDecoderFactory.h"
+#include "Epub/converters/PixelCacheBlit.h"
 
 // Cache file format:
 // - uint16_t width
@@ -38,35 +41,6 @@ std::string getCachePath(const std::string& imagePath) {
     return imagePath.substr(0, dotPos) + ".pxc";
   }
   return imagePath + ".pxc";
-}
-
-void clampCachedRowsToLandscapeStrip(const GfxRenderer& renderer, const int imageY, int& rowStart, int& rowEnd) {
-  if (!renderer.isStripTargetActive()) {
-    return;
-  }
-
-  const int stripY0 = renderer.getWriteOriginY();
-  const int stripY1Exclusive = stripY0 + renderer.getWriteRows();
-  int logicalY0;
-  int logicalY1Exclusive;
-
-  switch (renderer.getOrientation()) {
-    case GfxRenderer::LandscapeCounterClockwise:
-      logicalY0 = stripY0;
-      logicalY1Exclusive = stripY1Exclusive;
-      break;
-    case GfxRenderer::LandscapeClockwise:
-      logicalY0 = renderer.getDisplayHeight() - stripY1Exclusive;
-      logicalY1Exclusive = renderer.getDisplayHeight() - stripY0;
-      break;
-    default:
-      return;
-  }
-
-  const int stripRowStart = logicalY0 - imageY;
-  const int stripRowEnd = logicalY1Exclusive - imageY;
-  if (rowStart < stripRowStart) rowStart = stripRowStart;
-  if (rowEnd > stripRowEnd) rowEnd = stripRowEnd;
 }
 
 bool readValidCacheHeader(FsFile& cacheFile, const int expectedWidth, const int expectedHeight, uint16_t& cachedWidth,
@@ -153,27 +127,27 @@ bool renderFromCache(GfxRenderer& renderer, const std::string& cachePath, int x,
 
   int renderRowStart = clipYStart;
   int renderRowEnd = clipYEnd;
-  clampCachedRowsToLandscapeStrip(renderer, y, renderRowStart, renderRowEnd);
-  if (renderRowStart >= renderRowEnd) {
+  int renderColStart = clipXStart;
+  int renderColEnd = clipXEnd;
+  if (renderer.isStripTargetActive() &&
+      !epub_pixel_cache::clampCachedRangeToStrip(renderer.getOrientation(), renderer.getDisplayHeight(), x, y,
+                                                 renderer.getWriteOriginY(), renderer.getWriteRows(), renderRowStart,
+                                                 renderRowEnd, renderColStart, renderColEnd)) {
     cacheFile.close();
     return true;
   }
 
-  // Read several rows per SD access. A full-page image is re-rendered on every
-  // grayscale strip pass (~14x per page), and a one-row-per-read loop here means
-  // cachedHeight (~728) tiny reads through the storage mutex + SdFat each time —
-  // the dominant cost of displaying an image page. Batching rows into a ~4KB
-  // buffer cuts that to ~20 reads per pass without holding the whole image.
+  // Read several rows per SD access to cut per-row SdFat + storage-mutex overhead.
   const int bytesPerRow = (cachedWidth + 3) / 4;  // 2 bits per pixel, 4 pixels per byte
   const int rowsToRender = renderRowEnd - renderRowStart;
   int rowsPerRead = 4096 / bytesPerRow;
   if (rowsPerRead < 1) rowsPerRead = 1;
   if (rowsPerRead > rowsToRender) rowsPerRead = rowsToRender;
-  uint8_t* readBuffer = (uint8_t*)malloc((size_t)rowsPerRead * bytesPerRow);
+  auto readBuffer = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(rowsPerRead) * static_cast<size_t>(bytesPerRow));
   if (!readBuffer) {
     // Fall back to a single-row buffer under memory pressure.
     rowsPerRead = 1;
-    readBuffer = (uint8_t*)malloc(bytesPerRow);
+    readBuffer = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(bytesPerRow));
   }
   if (!readBuffer) {
     LOG_ERR("IMG", "Failed to allocate row buffer");
@@ -181,26 +155,30 @@ bool renderFromCache(GfxRenderer& renderer, const std::string& cachePath, int x,
     return false;
   }
 
-  DirectPixelWriter pw;
-  pw.init(renderer);
-
   const size_t dataOffset = 4U + static_cast<size_t>(renderRowStart) * static_cast<size_t>(bytesPerRow);
   if (!cacheFile.seek(dataOffset)) {
     LOG_ERR("IMG", "Cache seek error at row %d", renderRowStart);
-    free(readBuffer);
     cacheFile.close();
     return false;
   }
+
+  uint8_t* const writeTarget = renderer.getWriteTarget();
+  const GfxRenderer::Orientation orientation = renderer.getOrientation();
+  const GfxRenderer::RenderMode renderMode = renderer.getRenderMode();
+  const int displayWidth = renderer.getDisplayWidth();
+  const int displayHeight = renderer.getDisplayHeight();
+  const int displayWidthBytes = renderer.getDisplayWidthBytes();
+  const int originY = renderer.getWriteOriginY();
+  const int clipRows = renderer.getWriteRows();
 
   int rowsInBuffer = 0;
   int bufferRow = 0;
   for (int row = renderRowStart; row < renderRowEnd; row++) {
     if (bufferRow >= rowsInBuffer) {
       const int toRead = (renderRowEnd - row < rowsPerRead) ? (renderRowEnd - row) : rowsPerRead;
-      const size_t bytes = (size_t)toRead * bytesPerRow;
-      if (cacheFile.read(readBuffer, bytes) != static_cast<int>(bytes)) {
+      const size_t bytes = static_cast<size_t>(toRead) * static_cast<size_t>(bytesPerRow);
+      if (cacheFile.read(readBuffer.get(), bytes) != static_cast<int>(bytes)) {
         LOG_ERR("IMG", "Cache read error at row %d", row);
-        free(readBuffer);
         cacheFile.close();
         return false;
       }
@@ -208,27 +186,14 @@ bool renderFromCache(GfxRenderer& renderer, const std::string& cachePath, int x,
       bufferRow = 0;
     }
 
-    const uint8_t* rowBuffer = readBuffer + (size_t)bufferRow * bytesPerRow;
+    const uint8_t* rowBuffer = readBuffer.get() + static_cast<size_t>(bufferRow) * static_cast<size_t>(bytesPerRow);
     bufferRow++;
 
-    if (row < clipYStart) continue;
-    if (row >= clipYEnd) break;
-
-    const int destY = y + row;
-    pw.beginRow(destY);
-    // Walk only the on-screen columns: writePixel drops off-band rows but does
-    // not clip X, so this range is what keeps a partially off-screen image
-    // inside the framebuffer.
-    for (int col = clipXStart; col < clipXEnd; col++) {
-      const int byteIdx = col >> 2;            // col / 4
-      const int bitShift = 6 - (col & 3) * 2;  // MSB first within byte
-      uint8_t pixelValue = (rowBuffer[byteIdx] >> bitShift) & 0x03;
-
-      pw.writePixel(x + col, pixelValue);
-    }
+    epub_pixel_cache::blitCachedRowSinglePlane(orientation, renderMode, writeTarget, displayWidth, displayHeight,
+                                               displayWidthBytes, originY, clipRows, rowBuffer, y + row, x,
+                                               renderColStart, renderColEnd);
   }
 
-  free(readBuffer);
   cacheFile.close();
   return true;
 }
@@ -251,6 +216,118 @@ bool ImageBlock::hasValidCache() const {
 bool ImageBlock::needsDecode() const { return !imageFailedThisSession(imagePath) && !hasValidCache(); }
 
 void ImageBlock::clearSessionRenderFailures() { failedImageCount = 0; }
+
+bool ImageBlock::streamCachedGrayscale(GfxRenderer& renderer, const int x, const int y, uint8_t* lsbBuf,
+                                       uint8_t* msbBuf, const int stripHeightRows) const {
+  if (!lsbBuf || !msbBuf || stripHeightRows <= 0 || width <= 0 || height <= 0 || imageFailedThisSession(imagePath)) {
+    return false;
+  }
+
+  const int screenWidth = renderer.getScreenWidth();
+  const int screenHeight = renderer.getScreenHeight();
+  if (x >= screenWidth || y >= screenHeight || x + width <= 0 || y + height <= 0) {
+    return false;
+  }
+
+  FsFile cacheFile;
+  const std::string cachePath = getCachePath(imagePath);
+  if (!Storage.openFileForRead("IMG", cachePath, cacheFile)) {
+    return false;
+  }
+
+  uint16_t cachedWidth = 0;
+  uint16_t cachedHeight = 0;
+  if (!readValidCacheHeader(cacheFile, width, height, cachedWidth, cachedHeight)) {
+    cacheFile.close();
+    return false;
+  }
+
+  int clipXStart = 0;
+  int clipYStart = 0;
+  int clipXEnd = cachedWidth;
+  int clipYEnd = cachedHeight;
+  if (x < 0) clipXStart = -x;
+  if (y < 0) clipYStart = -y;
+  if (screenWidth - x < clipXEnd) clipXEnd = screenWidth - x;
+  if (screenHeight - y < clipYEnd) clipYEnd = screenHeight - y;
+
+  const int bytesPerRow = (cachedWidth + 3) / 4;
+  int rowsPerRead = 4096 / bytesPerRow;
+  if (rowsPerRead < 1) rowsPerRead = 1;
+  if (rowsPerRead > cachedHeight) rowsPerRead = cachedHeight;
+  // Transient read buffer reused across all strips to avoid per-strip heap churn.
+  auto readBuffer = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(rowsPerRead) * static_cast<size_t>(bytesPerRow));
+  if (!readBuffer) {
+    rowsPerRead = 1;
+    readBuffer = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(bytesPerRow));
+  }
+  if (!readBuffer) {
+    LOG_ERR("IMG", "Failed to allocate dual-plane row buffer");
+    cacheFile.close();
+    return false;
+  }
+
+  const GfxRenderer::Orientation orientation = renderer.getOrientation();
+  const int displayWidth = renderer.getDisplayWidth();
+  const int displayHeight = renderer.getDisplayHeight();
+  const int displayWidthBytes = renderer.getDisplayWidthBytes();
+  size_t currentFilePos = 4U;
+
+  for (int stripY0 = 0; stripY0 < displayHeight; stripY0 += stripHeightRows) {
+    const int rows = std::min(stripHeightRows, displayHeight - stripY0);
+    const size_t stripBytes = static_cast<size_t>(rows) * static_cast<size_t>(displayWidthBytes);
+    std::memset(lsbBuf, 0x00, stripBytes);
+    std::memset(msbBuf, 0x00, stripBytes);
+
+    int renderRowStart = clipYStart;
+    int renderRowEnd = clipYEnd;
+    int renderColStart = clipXStart;
+    int renderColEnd = clipXEnd;
+    if (clipXStart < clipXEnd && clipYStart < clipYEnd &&
+        epub_pixel_cache::clampCachedRangeToStrip(orientation, displayHeight, x, y, stripY0, rows, renderRowStart,
+                                                  renderRowEnd, renderColStart, renderColEnd)) {
+      const size_t dataOffset = 4U + static_cast<size_t>(renderRowStart) * static_cast<size_t>(bytesPerRow);
+      if (currentFilePos != dataOffset) {
+        if (!cacheFile.seek(dataOffset)) {
+          LOG_ERR("IMG", "Cache seek error during dual-plane grayscale at row %d", renderRowStart);
+          cacheFile.close();
+          return false;
+        }
+        currentFilePos = dataOffset;
+      }
+
+      int rowsInBuffer = 0;
+      int bufferRow = 0;
+      for (int row = renderRowStart; row < renderRowEnd; row++) {
+        if (bufferRow >= rowsInBuffer) {
+          const int toRead = std::min(renderRowEnd - row, rowsPerRead);
+          const size_t bytes = static_cast<size_t>(toRead) * static_cast<size_t>(bytesPerRow);
+          if (cacheFile.read(readBuffer.get(), bytes) != static_cast<int>(bytes)) {
+            LOG_ERR("IMG", "Cache read error during dual-plane grayscale at row %d", row);
+            cacheFile.close();
+            return false;
+          }
+          currentFilePos += bytes;
+          rowsInBuffer = toRead;
+          bufferRow = 0;
+        }
+
+        const uint8_t* rowBuffer = readBuffer.get() + static_cast<size_t>(bufferRow) * static_cast<size_t>(bytesPerRow);
+        bufferRow++;
+
+        epub_pixel_cache::blitCachedRowDualGrayscale(orientation, lsbBuf, msbBuf, displayWidth, displayHeight,
+                                                     displayWidthBytes, stripY0, rows, rowBuffer, y + row, x,
+                                                     renderColStart, renderColEnd);
+      }
+    }
+
+    renderer.writeGrayscalePlaneStrip(true, lsbBuf, stripY0, rows);
+    renderer.writeGrayscalePlaneStrip(false, msbBuf, stripY0, rows);
+  }
+
+  cacheFile.close();
+  return true;
+}
 
 void ImageBlock::renderPlaceholder(GfxRenderer& renderer, const int x, const int y, const bool foregroundBlack) const {
   renderer.fillRect(x, y, width, height, foregroundBlack);

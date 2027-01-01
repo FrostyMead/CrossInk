@@ -909,6 +909,10 @@ void setup() {
              snapshotTarget == static_cast<uint32_t>(NetworkBootTarget::FILE_TRANSFER)) {
     KOREADER_STORE.loadFromFile();
   }
+#ifdef SIMULATOR
+  // Select the smoke theme before the first render can hold references to the previous theme.
+  configureSimulatorSmokeTheme();
+#endif
   UITheme::getInstance().reload();
   ButtonNavigator::setMappedInputManager(mappedInputManager);
   logBootHeap("boot state ready");

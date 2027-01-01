@@ -42,6 +42,10 @@ enum class SmokeStep : uint8_t {
 
 class SimulatorSmokeTest {
  public:
+  static void configureBootTheme() {
+    if (enabled()) applyRequestedTheme();
+  }
+
   void tick() {
     if (!enabled()) return;
 
@@ -107,7 +111,6 @@ class SimulatorSmokeTest {
     }
 
     SETTINGS.uiTheme = static_cast<uint8_t>(theme);
-    UITheme::getInstance().reload();
     LOG_INF("SMOKE", "Using theme index %d", theme);
   }
 
@@ -160,7 +163,6 @@ class SimulatorSmokeTest {
         if (!SimulatorHomeKeyInput::verifyTimingContract()) {
           fail("Simulator Home key timing contract failed");
         }
-        applyRequestedTheme();
         activityManager.goHome();
         queueStep("Home", SmokeStep::Home);
         break;
@@ -466,6 +468,8 @@ class SimulatorSmokeTest {
 SimulatorSmokeTest smokeTest;
 
 }  // namespace
+
+void configureSimulatorSmokeTheme() { SimulatorSmokeTest::configureBootTheme(); }
 
 void runSimulatorSmokeTestTick() { smokeTest.tick(); }
 

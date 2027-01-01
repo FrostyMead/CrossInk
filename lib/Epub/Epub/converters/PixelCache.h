@@ -112,9 +112,22 @@ struct PixelCache {
       return false;
     }
 
-    LOG_DBG("IMG", "Cache stream started: %s (%dx%d, band %d rows)", cachePath.c_str(), w, h, bandRows);
     ok = true;
     return true;
+  }
+
+  // Ensure rows [rowStart, rowEnd) fit within the active in-RAM band.
+  // Only flushes to SD once the band is full, batching up to bandRows rows into
+  // a single contiguous file.write() instead of one tiny write per scanline.
+  bool ensureRange(int rowStart, int rowEnd) {
+    if (!ok) return false;
+    if (rowStart < 0) rowStart = 0;
+    if (rowEnd > height) rowEnd = height;
+    if (rowStart >= rowEnd) return true;
+    if (rowStart >= bandStart && rowEnd <= bandStart + bandRows) {
+      return true;
+    }
+    return advanceTo(rowStart);
   }
 
   // Flush every output row below newTopRow (they are final in raster order) and
@@ -125,18 +138,37 @@ struct PixelCache {
     if (newTopRow <= bandStart) return true;
     if (newTopRow > height) newTopRow = height;
 
-    for (int r = bandStart; r < newTopRow; ++r) {
-      const int idx = r - bandStart;
-      const uint8_t* rowPtr = (idx < bandRows) ? (buffer + (size_t)idx * bytesPerRow) : zeroRow;
-      if (file.write(rowPtr, (size_t)bytesPerRow) != (size_t)bytesPerRow) {
-        LOG_ERR("IMG", "Cache write error at row %d", r);
+    const int rowsToFlush = newTopRow - bandStart;
+    const int bufferedRows = (rowsToFlush < bandRows) ? rowsToFlush : bandRows;
+    if (bufferedRows > 0) {
+      const size_t bytes = static_cast<size_t>(bufferedRows) * static_cast<size_t>(bytesPerRow);
+      if (file.write(buffer, bytes) != bytes) {
+        LOG_ERR("IMG", "Cache write error at row %d", bandStart);
         ok = false;
         return false;
       }
     }
+
+    int gapRows = rowsToFlush - bufferedRows;
+    if (gapRows > 0) {
+      // Zero-fill any skipped gap rows in batched chunks using the cleared band buffer.
+      memset(buffer, 0, static_cast<size_t>(bandRows) * static_cast<size_t>(bytesPerRow));
+      while (gapRows > 0) {
+        const int chunk = (gapRows < bandRows) ? gapRows : bandRows;
+        const size_t bytes = static_cast<size_t>(chunk) * static_cast<size_t>(bytesPerRow);
+        if (file.write(buffer, bytes) != bytes) {
+          LOG_ERR("IMG", "Cache gap write error at row %d", newTopRow - gapRows);
+          ok = false;
+          return false;
+        }
+        gapRows -= chunk;
+      }
+    } else {
+      memset(buffer, 0, static_cast<size_t>(bandRows) * static_cast<size_t>(bytesPerRow));  // fresh band
+    }
+
     flushedRows = newTopRow;
     bandStart = newTopRow;
-    memset(buffer, 0, (size_t)bandRows * bytesPerRow);  // fresh band (gaps stay black)
     return true;
   }
 
@@ -147,18 +179,35 @@ struct PixelCache {
       abort();
       return false;
     }
-    for (int r = flushedRows; r < height; ++r) {
-      const int idx = r - bandStart;
-      const uint8_t* rowPtr = (idx >= 0 && idx < bandRows) ? (buffer + (size_t)idx * bytesPerRow) : zeroRow;
-      if (file.write(rowPtr, (size_t)bytesPerRow) != (size_t)bytesPerRow) {
-        LOG_ERR("IMG", "Cache write error at row %d", r);
-        abort();
-        return false;
+    if (flushedRows < height) {
+      const int remaining = height - flushedRows;
+      const int bufferedRows = (remaining < bandRows) ? remaining : bandRows;
+      if (bufferedRows > 0) {
+        const size_t bytes = static_cast<size_t>(bufferedRows) * static_cast<size_t>(bytesPerRow);
+        if (file.write(buffer, bytes) != bytes) {
+          LOG_ERR("IMG", "Cache write error at row %d", flushedRows);
+          abort();
+          return false;
+        }
+        flushedRows += bufferedRows;
+      }
+      int gapRows = height - flushedRows;
+      if (gapRows > 0) {
+        memset(buffer, 0, static_cast<size_t>(bandRows) * static_cast<size_t>(bytesPerRow));
+        while (gapRows > 0) {
+          const int chunk = (gapRows < bandRows) ? gapRows : bandRows;
+          const size_t bytes = static_cast<size_t>(chunk) * static_cast<size_t>(bytesPerRow);
+          if (file.write(buffer, bytes) != bytes) {
+            LOG_ERR("IMG", "Cache finalize write error at row %d", flushedRows);
+            abort();
+            return false;
+          }
+          flushedRows += chunk;
+          gapRows -= chunk;
+        }
       }
     }
     file.close();
-    LOG_DBG("IMG", "Cache written: %s (%dx%d, %d bytes)", cachePathStr.c_str(), width, height,
-            4 + bytesPerRow * height);
     ok = false;  // file handed off; nothing left to clean up
     return true;
   }

@@ -1,15 +1,18 @@
 <div class="page-header">
   <div class="page-header-left">
-    <h2>File Manager</h2>
+    <h2>Library</h2>
     <div class="breadcrumb-inline" id="directory-breadcrumbs"></div>
   </div>
 
   <div class="action-buttons">
-    <button class="action-btn upload-action-btn" onclick="openUploadModal()">📤 Upload</button>
-    <button class="action-btn folder-action-btn" onclick="openFolderModal()">📁 New Folder</button>
-    <button class="action-btn delete-action-btn" onclick="openDeleteSelectedModal()">🗑️ Delete Selected</button>
+    <button class="action-btn upload-action-btn" onclick="openUploadModal()">Upload files</button>
+    <button class="action-btn frost-optimize-action-btn" onclick="addMangaHere()">Add manga</button>
+    <button class="action-btn folder-action-btn" onclick="openFolderModal()">New folder</button>
+    <button class="action-btn delete-action-btn" onclick="openDeleteSelectedModal()">Delete selected</button>
   </div>
 </div>
+
+<nav class="shelf-links" aria-label="Shelves"><a href="/files">All files</a><a href="/files?path=/Books">Books</a><a href="/files?path=/Comics">Comics</a></nav>
 
 <!-- Failed Uploads Banner -->
 <div class="failed-uploads-banner" id="failedUploadsBanner">
@@ -27,6 +30,18 @@
     <span class="summary-inline" id="folder-summary"></span>
   </div>
 
+  <div class="library-tools">
+    <div role="group" aria-label="Library view">
+      <button id="show-covers" aria-pressed="false">Covers</button>
+      <button id="show-list" aria-pressed="true">Files</button>
+    </div>
+    <input type="search" id="find-book" placeholder="Search titles" aria-label="Search titles" hidden>
+  </div>
+  <section id="book-shelf" aria-label="Book covers" hidden>
+    <div id="shelf-folders"></div>
+    <p id="shelf-count" role="status"></p>
+    <div id="book-grid"></div>
+  </section>
   <div id="file-table">
     <div class="loader-container">
       <span class="loader"></span>
@@ -37,12 +52,12 @@
 <div class="modal-overlay" id="uploadModal">
   <div class="modal">
     <button class="modal-close" id="uploadModalClose" onclick="closeUploadModal()">&times;</button>
-    <h3>📤 Upload file</h3>
+    <h3>Add files</h3>
     <div class="upload-form">
-      <p class="file-info">Select a file to upload to <strong id="uploadPathDisplay"></strong></p>
+      <p class="file-info">Send files to <strong id="uploadPathDisplay"></strong></p>
       <div class="drop-zone" id="dropZone">
         <input type="file" id="fileInput" onchange="validateFile()" multiple />
-        <p class="drop-zone-hint">⬇ Drop files here — or click to browse</p>
+        <p class="drop-zone-hint">Drop files here or choose files</p>
       </div>
       <div class="picker-columns" id="pickerColumns">
         <div class="convert-options" id="convertOptions" style="display: none">
@@ -60,6 +75,23 @@
 
           <div id="convertInfo" style="display: none; margin-bottom: 10px; font-size: 0.9em"></div>
 
+          <div class="advanced-setting-row">
+            <div class="setting-label">
+              <div class="setting-title">Rename from Book Metadata</div>
+              <div class="setting-desc">Use Title - Author.epub when available</div>
+            </div>
+            <div class="setting-controls">
+              <label class="toggle-switch">
+                <input
+                  type="checkbox"
+                  id="renameFromMetadataToggle"
+                  onchange="updateUploadSettingsPersistence()"
+                />
+                <span class="toggle-slider"></span>
+              </label>
+            </div>
+          </div>
+
           <div class="convert-settings" id="convertSettings" style="display: block">
             <span>⚫ True-Grayscale</span>
             <span id="convertSizeSummary">📏 Max 480×800px</span>
@@ -68,6 +100,66 @@
           </div>
           <!-- Advanced Settings Content -->
           <div class="advanced-settings-content" id="advancedSettingsContent">
+            <div class="advanced-setting-row section-split-setting-row">
+              <div class="setting-label">
+                <div class="setting-title">Split Long Sections</div>
+                <div class="setting-desc">Break oversized chapters into smaller reader-friendly sections</div>
+              </div>
+              <div class="setting-controls">
+                <label class="toggle-switch">
+                  <input type="checkbox" id="splitLongSectionsToggle" onchange="updateUploadSettingsPersistence()" />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+            <div class="advanced-setting-row">
+              <div class="setting-label">
+                <div class="setting-title">❄️ Frost Clean Typography</div>
+                <div class="setting-desc">Remove device-hostile styling while preserving headings, emphasis and reflow</div>
+              </div>
+              <div class="setting-controls">
+                <label class="toggle-switch">
+                  <input type="checkbox" id="frostCleanToggle" onchange="updateUploadSettingsPersistence()" checked />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+            <div class="advanced-setting-row optimizer-profile-row">
+              <div class="setting-label">
+                <div class="setting-title">🖼️ Inline Image Profile</div>
+                <div class="setting-desc">Tune illustrations for the selected display before they enter the EPUB</div>
+              </div>
+              <div class="setting-controls">
+                <select id="epubImageProfile" class="frost-select" onchange="setEpubImageProfile(this.value)">
+                  <option value="natural">Natural</option>
+                  <option value="lineart">Line Art</option>
+                  <option value="photo">Photo</option>
+                </select>
+              </div>
+            </div>
+            <div class="advanced-setting-row optimizer-slider-row">
+              <div class="setting-label">
+                <div class="setting-title">Tone</div>
+                <div class="setting-desc">Gamma, contrast and post-resize sharpening</div>
+              </div>
+              <div class="frost-tone-controls">
+                <label>Gamma <output id="epubGammaValue">1.00</output><input id="epubGamma" type="range" min="70" max="135" value="100" oninput="updateEpubToneControls()" /></label>
+                <label>Contrast <output id="epubContrastValue">12%</output><input id="epubContrast" type="range" min="0" max="40" value="12" oninput="updateEpubToneControls()" /></label>
+                <label>Sharpness <output id="epubSharpnessValue">30%</output><input id="epubSharpness" type="range" min="0" max="100" value="30" oninput="updateEpubToneControls()" /></label>
+              </div>
+            </div>
+            <div class="advanced-setting-row">
+              <div class="setting-label">
+                <div class="setting-title">Auto Black &amp; White Points</div>
+                <div class="setting-desc">Use the image histogram to recover clean paper and stronger blacks</div>
+              </div>
+              <div class="setting-controls">
+                <label class="toggle-switch">
+                  <input type="checkbox" id="epubAutoLevelsToggle" onchange="updateUploadSettingsPersistence()" checked />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+            </div>
             <!-- JPEG Quality -->
             <div class="advanced-setting-row quality-row">
               <div class="setting-title">📦 JPEG Quality</div>
@@ -120,6 +212,7 @@
                   max="10000"
                   step="1"
                   value="1500"
+                  onchange="updateUploadSettingsPersistence()"
                 />
               </div>
             </div>
@@ -169,7 +262,19 @@
               </div>
               <div class="setting-controls">
                 <label class="toggle-switch">
-                  <input type="checkbox" id="export-log-checkbox" />
+                  <input type="checkbox" id="export-log-checkbox" onchange="updateUploadSettingsPersistence()" />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+            <div class="advanced-setting-row">
+              <div class="setting-label">
+                <div class="setting-title">Remember Settings</div>
+                <div class="setting-desc">Store these upload options in this browser</div>
+              </div>
+              <div class="setting-controls">
+                <label class="toggle-switch">
+                  <input type="checkbox" id="rememberUploadSettings" onchange="updateUploadSettingsPersistence()" />
                   <span class="toggle-slider"></span>
                 </label>
               </div>
@@ -244,6 +349,126 @@
   </div>
 </div>
 
+<!-- Frost Manga / Comic Optimizer -->
+<div class="modal-overlay" id="mangaOptimizerModal">
+  <div class="modal manga-optimizer-mode">
+    <button class="modal-close" aria-label="Close Manga Lab" id="mangaOptimizerClose" onclick="closeMangaOptimizer()">&times;</button>
+    <div class="manga-lab-header">
+      <div>
+        <span class="test-pill">COMICS</span>
+        <h3>Manga Lab</h3>
+        <p>Preview and send a guided EPUB to <strong id="mangaDestination"></strong>.</p>
+      </div>
+      <div class="x4-resolution-badge">EPUB<br /><small>portrait + landscape</small></div>
+    </div>
+
+    <div class="manga-source-grid">
+      <label class="manga-drop-card">
+        <span class="manga-drop-icon">📚</span>
+        <strong>Choose EPUB, CBZ or ZIP</strong>
+        <small>Or drop an archive here</small>
+        <input type="file" id="mangaArchiveInput" accept=".epub,.cbz,.zip,application/epub+zip,application/zip" onchange="loadMangaArchive(this.files[0])" />
+      </label>
+      <label class="manga-drop-card">
+        <span class="manga-drop-icon">🗂️</span>
+        <strong>Choose image folder</strong>
+        <small>Nothing leaves your browser until you upload</small>
+        <input type="file" id="mangaFolderInput" accept="image/*" multiple webkitdirectory onchange="loadMangaImageFiles(this.files)" />
+      </label>
+    </div>
+
+    <div id="mangaWorkspace" class="manga-workspace" hidden>
+      <div class="manga-settings-panel">
+        <div class="manga-field-row">
+          <label>Title<input id="mangaTitle" type="text" maxlength="120" /></label>
+          <label>Author<input id="mangaAuthor" type="text" maxlength="60" placeholder="Optional" /></label>
+        </div>
+        <div class="manga-field-row compact">
+          <label>Reading order
+            <select id="mangaDirection" class="frost-select" onchange="resetMangaPanelPreview()">
+              <option value="rtl">Manga — right to left</option>
+              <option value="ltr">Comic — left to right</option>
+            </select>
+          </label>
+          <label>Artwork preset
+            <select id="mangaPreset" class="frost-select" onchange="applyMangaPreset(this.value)">
+              <option value="manga">Clean Manga</option>
+              <option value="screentone">Screentone</option>
+              <option value="graphic">Graphic Novel</option>
+              <option value="colour">Colour Comic</option>
+            </select>
+          </label>
+          <label>Dithering
+            <select id="mangaDither" class="frost-select" onchange="refreshMangaPreview()">
+              <option value="threshold">Crisp 4-shade</option>
+              <option value="ordered">Ordered — screentones</option>
+              <option value="diffusion">Diffusion — gradients</option>
+            </select>
+          </label>
+        </div>
+        <details class="panel-options">
+          <summary>Panel layout and image adjustments</summary>
+        <div class="manga-toggle-row">
+          <label><input id="mangaGuidedPanels" type="checkbox" checked onchange="resetMangaPanelPreview()" /> Guided panel view</label>
+          <label><input id="mangaKeepOverview" type="checkbox" onchange="resetMangaPanelPreview()" /> Keep full-page overview</label>
+          <label><input id="mangaAutoSpread" type="checkbox" checked onchange="resetMangaPanelPreview()" /> Detect &amp; split spreads</label>
+          <label><input id="mangaAutoCrop" type="checkbox" checked onchange="resetMangaPanelPreview()" /> Trim empty borders</label>
+          <label><input id="mangaUpscale" type="checkbox" checked onchange="refreshMangaPreview()" /> Optimize panel resolution</label>
+        </div>
+        <div class="manga-tone-grid">
+          <label>Gamma <output id="mangaGammaValue">0.92</output><input id="mangaGamma" type="range" min="65" max="140" value="92" oninput="updateMangaToneControls()" /></label>
+          <label>Contrast <output id="mangaContrastValue">24%</output><input id="mangaContrast" type="range" min="0" max="50" value="24" oninput="updateMangaToneControls()" /></label>
+          <label>Sharpness <output id="mangaSharpnessValue">55%</output><input id="mangaSharpness" type="range" min="0" max="100" value="55" oninput="updateMangaToneControls()" /></label>
+          <label>Spread overlap <output id="mangaOverlapValue">2%</output><input id="mangaOverlap" type="range" min="0" max="8" value="2" oninput="updateMangaToneControls()" /></label>
+        </div>
+        </details>
+      </div>
+
+      <div class="manga-preview-panel">
+        <div class="manga-preview-copy">
+          <strong id="mangaSourceSummary">0 pages</strong>
+          <label class="manga-preview-orientation">Display
+            <select id="mangaDevice" class="frost-select" onchange="setDeviceTarget(this.value)">
+              <option value="auto">Auto</option>
+              <option value="X3">X3</option>
+              <option value="X4">X4</option>
+            </select>
+          </label>
+          <label class="manga-preview-orientation">Preview
+            <select id="mangaPreviewOrientation" class="frost-select" onchange="syncMangaDisplay()">
+              <option value="portrait">Portrait</option>
+              <option value="landscape">Landscape</option>
+            </select>
+          </label>
+          <span id="mangaPreviewNote">Select a page to preview the four-shade EPUB output.</span>
+        </div>
+        <div class="manga-preview-layout">
+          <div class="manga-page-strip" id="mangaPageStrip"></div>
+          <div class="x4-preview-shell">
+            <div class="x4-preview-screen"><canvas id="mangaPreviewCanvas" width="480" height="800"></canvas></div>
+            <div class="x4-preview-caption" id="mangaPreviewCaption">Output preview</div>
+            <div class="manga-panel-stepper" id="mangaPanelStepper" hidden>
+              <button type="button" aria-label="Previous detected panel" onclick="stepMangaPreviewPanel(-1)">&lsaquo;</button>
+              <span id="mangaPanelCounter">Panel 1 of 1</span>
+              <button type="button" aria-label="Next detected panel" onclick="stepMangaPreviewPanel(1)">&rsaquo;</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+    <div class="manga-progress" id="mangaProgress" role="status" hidden>
+        <div class="manga-progress-copy"><span id="mangaProgressText">Preparing…</span><span id="mangaProgressPercent">0%</span></div>
+        <div class="manga-progress-track"><div id="mangaProgressFill"></div></div>
+      </div>
+      <div class="manga-actions">
+        <button class="delete-btn-cancel" onclick="closeMangaOptimizer()">Cancel</button>
+        <button class="action-btn" id="mangaDownloadBtn" onclick="buildMangaBook('download')">Save EPUB</button>
+        <button class="upload-btn optimize" id="mangaUploadBtn" onclick="buildMangaBook('upload')">Send to reader</button>
+      </div>
+  </div>
+</div>
+
 <!-- New Folder Modal -->
 <div class="modal-overlay" id="folderModal">
   <div class="modal">
@@ -270,7 +495,7 @@
     <button class="modal-close" onclick="closeDeleteModal()">&times;</button>
     <h3>🗑️ Delete Item(s)</h3>
     <div class="folder-form">
-      <p class="delete-warning">⚠️ This action cannot be undone!</p>
+      <p class="delete-warning">⚠️ This action cannot be undone. Folders and everything inside them will be deleted.</p>
       <p class="file-info">Are you sure you want to delete the following item(s)?</p>
       <div id="deleteItemList" style="max-height: 240px; overflow: auto; margin-bottom: 10px"></div>
       <button class="delete-btn-confirm" onclick="confirmDelete()">Delete</button>

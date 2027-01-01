@@ -1,9 +1,9 @@
 // get current path from query parameter
-const currentPath = decodeURIComponent(new URLSearchParams(window.location.search).get("path") || "/");
+const currentPath = new URLSearchParams(window.location.search).get("path") || "/";
 
 if (currentPath !== "/") {
   const leaf = currentPath.split("/").filter(Boolean).pop();
-  if (leaf) document.title = leaf + " - Files - CrossInk Reader";
+  if (leaf) document.title = leaf + " - Files - FrostInk";
 }
 
 // Network status monitoring
@@ -90,6 +90,21 @@ function formatFileSize(bytes) {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)).toLocaleString() + " " + sizes[i];
 }
 
+async function ensureShelf(path) {
+  if (path !== "/Books" && path !== "/Comics") return;
+  const root = await fetch("/api/files?path=%2F&_=" + Date.now());
+  if (!root.ok) throw new Error("Cannot read SD card");
+  const name = path.slice(1);
+  const match = (await root.json()).find(entry => entry.name.toLowerCase() === name.toLowerCase());
+  if (match?.isDirectory) return;
+  if (match) throw new Error(path + " is a file");
+  const form = new FormData();
+  form.append("name", name);
+  form.append("path", "/");
+  const response = await fetch("/mkdir", { method: "POST", body: form });
+  if (!response.ok) throw new Error("Cannot create " + path);
+}
+
 async function hydrate() {
   // Fetch CrossInk version
   fetchVersion();
@@ -100,6 +115,7 @@ async function hydrate() {
       if (e.target === overlay) {
         // Call the appropriate close function for each modal to ensure cleanup
         if (overlay.id === "uploadModal") return closeUploadModal();
+        if (overlay.id === "mangaOptimizerModal") return closeMangaOptimizer();
         if (overlay.id === "folderModal") return closeFolderModal();
         if (overlay.id === "deleteModal") return closeDeleteModal();
         if (overlay.id === "renameModal") return closeRenameModal();
@@ -134,6 +150,7 @@ async function hydrate() {
 
   let files = [];
   try {
+    await ensureShelf(currentPath);
     const response = await fetch("/api/files?path=" + encodeURIComponent(currentPath) + "&_=" + Date.now());
     if (!response.ok) {
       throw new Error("Failed to load files: " + response.status + " " + response.statusText);
@@ -141,10 +158,16 @@ async function hydrate() {
     files = await response.json();
   } catch (e) {
     console.error(e);
-    fileTable.innerHTML = '<div class="no-files">An error occurred while loading the files</div>';
+    fileTable.innerHTML = '<div class="no-files">Cannot open this folder. Check the SD card and reload.</div>';
     return;
   }
 
+  const add = new URLSearchParams(location.search).get("add");
+  if ((add === "book" && currentPath === "/Books") || (add === "manga" && currentPath === "/Comics")) {
+    history.replaceState(null, "", "/files?path=" + encodeURIComponent(currentPath));
+    if (add === "book") openUploadModal();
+    else openMangaOptimizer();
+  }
   let folderCount = 0;
   let totalSize = 0;
   files.forEach((file) => {
@@ -158,6 +181,7 @@ async function hydrate() {
   document.getElementById("folder-summary").innerHTML =
     `${folderCount} ${folderLabel}, ${fileCount} ${fileLabel}, ${formatFileSize(totalSize)}`;
 
+  setupBookshelf(files, !add);
   if (files.length === 0) {
     fileTable.innerHTML = '<div class="no-files">This folder is empty</div>';
   } else {
@@ -265,22 +289,14 @@ function handleFileActionClick(event) {
 
 // Modal functions
 function openUploadModal() {
-  // Reset converter variables to defaults
-  ENABLE_GRAYSCALE = true;
-  JPEG_QUALITY = 85;
-  HANDEDNESS = "right";
-  OVERLAP_PERCENT = 5;
   imageStates = {};
+  restoreUploadSettingsFromStorage();
 
   // Hide convert options when opening modal (no files selected initially)
   const convertOptions = document.getElementById("convertOptions");
   if (convertOptions) {
     convertOptions.style.display = "none";
   }
-
-  // Reset rotation and overlap UI
-  setHandedness("right");
-  setOverlap(5);
 
   // Hide log section from previous session
   const logSection = document.getElementById("log-section");
@@ -346,7 +362,8 @@ function closeUploadModal() {
   document.getElementById("progress-container").style.display = "none";
   document.getElementById("progress-fill").style.width = "0%";
   document.getElementById("progress-fill").style.backgroundColor = "#27ae60";
-  document.getElementById("convertBeforeUpload").checked = false;
+  const convertOptions = document.getElementById("convertOptions");
+  if (convertOptions) convertOptions.style.display = "none";
   document.getElementById("convertInfo").style.display = "none";
   document.getElementById("convertWarning").style.display = "none";
   // Clear image picker cache and reset layout
@@ -368,15 +385,7 @@ function closeUploadModal() {
     advancedOptionsToggle.style.opacity = "0.5";
     advancedOptionsToggle.style.pointerEvents = "none";
   }
-  // Reset to defaults
-  document.getElementById("qualitySlider").value = 85;
-  document.getElementById("qualityInput").value = 85;
-  const referenceCharactersInput = document.getElementById("referenceCharactersInput");
-  if (referenceCharactersInput) referenceCharactersInput.value = X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE;
-  setHandedness("right");
-  setOverlap(5);
-  // Update converter variables
-  updateQualitySettings();
+  applyUploadSettings();
 }
 
 function updateBatchModeUI(isBatch) {
@@ -413,6 +422,7 @@ function toggleConvertOptions() {
     advancedOptionsToggle.style.opacity = checked ? "1" : "0.5";
     advancedOptionsToggle.style.pointerEvents = checked ? "auto" : "none";
   }
+  updateUploadSettingsPersistence();
 }
 
 function toggleAdvancedOptions() {
@@ -450,12 +460,8 @@ function toggleAdvancedOptions() {
 function setQualityPreset(value) {
   document.getElementById("qualitySlider").value = value;
   document.getElementById("qualityInput").value = value;
-  // Update active preset
   document.querySelectorAll(".quality-preset").forEach((btn) => {
-    btn.classList.remove("active");
-    if (parseInt(btn.dataset.value, 10) === value) {
-      btn.classList.add("active");
-    }
+    btn.classList.toggle("active", parseInt(btn.dataset.value, 10) === value);
   });
   updateQualitySettings();
 }
@@ -475,6 +481,7 @@ function updateQualitySettings() {
   // Update converter variables (used by processImage and applyGrayscale)
   JPEG_QUALITY = parseInt(quality, 10);
   ENABLE_GRAYSCALE = true; // Always grayscale for e-ink
+  updateUploadSettingsPersistence();
 }
 
 function setHandedness(value) {
@@ -487,6 +494,7 @@ function setHandedness(value) {
   if (document.getElementById("imagePickerSection").style.display !== "none") {
     renderImageGrid();
   }
+  updateUploadSettingsPersistence();
 }
 
 function setOverlap(value) {
@@ -495,6 +503,32 @@ function setOverlap(value) {
   document.querySelectorAll(".overlap-btn").forEach((btn) => {
     btn.classList.toggle("active", parseInt(btn.dataset.value) === value);
   });
+  updateUploadSettingsPersistence();
+}
+
+const EPUB_IMAGE_PROFILES = Object.freeze({
+  natural: { gamma: 100, contrast: 12, sharpness: 30 },
+  lineart: { gamma: 88, contrast: 28, sharpness: 62 },
+  photo: { gamma: 106, contrast: 8, sharpness: 20 },
+});
+
+function setEpubImageProfile(value) {
+  const profile = EPUB_IMAGE_PROFILES[value] || EPUB_IMAGE_PROFILES.natural;
+  document.getElementById("epubImageProfile").value = value in EPUB_IMAGE_PROFILES ? value : "natural";
+  document.getElementById("epubGamma").value = profile.gamma;
+  document.getElementById("epubContrast").value = profile.contrast;
+  document.getElementById("epubSharpness").value = profile.sharpness;
+  updateEpubToneControls();
+}
+
+function updateEpubToneControls() {
+  const gamma = parseInt(document.getElementById("epubGamma")?.value || "100", 10);
+  const contrast = parseInt(document.getElementById("epubContrast")?.value || "12", 10);
+  const sharpness = parseInt(document.getElementById("epubSharpness")?.value || "30", 10);
+  document.getElementById("epubGammaValue").textContent = (gamma / 100).toFixed(2);
+  document.getElementById("epubContrastValue").textContent = `${contrast}%`;
+  document.getElementById("epubSharpnessValue").textContent = `${sharpness}%`;
+  updateUploadSettingsPersistence();
 }
 
 // ============================================================================
@@ -739,6 +773,7 @@ async function extractImagesForPreview(file) {
       fitsScreen: fitsScreen,
       canHSplit: canHSplit,
       canVSplit: canVSplit,
+      data: data,
     });
   }
 
@@ -999,16 +1034,30 @@ function renderImageGrid() {
       item.title = `${img.width}×${img.height} - ${stateText}${partsText}`;
       item.innerHTML = `
           <span class="image-state-badge">${stateLabels[state] || "•"}</span>
+          <button class="image-optimizer-preview-btn" type="button" title="Preview optimized X4 output">Preview</button>
           <div class="image-preview-overlay">
             ${splitLinesHtml}
           </div>
           <img src="${img.dataUrl}" alt="${img.name}" loading="lazy">
           <div class="image-name">${img.name}</div>
         `;
+      item.querySelector(".image-optimizer-preview-btn").onclick = (event) => {
+        event.stopPropagation();
+        previewOptimizedEpubImage(img).catch((error) => alert(`Preview failed: ${error.message}`));
+      };
     }
 
     imageGrid.appendChild(item);
   });
+}
+
+let optimizedPreviewObjectUrl = "";
+async function previewOptimizedEpubImage(image) {
+  const result = await processImage(image.data, getImageState(image.path), image.path);
+  if (!result.parts.length) return;
+  if (optimizedPreviewObjectUrl) URL.revokeObjectURL(optimizedPreviewObjectUrl);
+  optimizedPreviewObjectUrl = URL.createObjectURL(new Blob([result.parts[0].data], { type: "image/jpeg" }));
+  openImagePreview(optimizedPreviewObjectUrl, `${image.name} — optimized X4 preview${result.parts.length > 1 ? ` (part 1 of ${result.parts.length})` : ""}`);
 }
 
 /**
@@ -1118,8 +1167,13 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   if (qualitySlider && qualityInput) {
-    // Initialize converter variables with UI default values
-    updateQualitySettings();
+    // Initialize converter variables without overwriting remembered settings.
+    suppressUploadSettingsSave = true;
+    try {
+      updateQualitySettings();
+    } finally {
+      suppressUploadSettingsSave = false;
+    }
 
     // Deselect all presets when slider is manually changed
     const deselectPresets = function () {
@@ -1373,15 +1427,13 @@ function validateFile() {
   const hasEpub = Array.from(files).some((f) => f.name.toLowerCase().endsWith(".epub"));
   if (files.length > 0 && hasEpub) {
     convertOptions.style.display = "block";
+    toggleConvertOptions();
   } else {
     convertOptions.style.display = "none";
-    // Clear stale checkbox state so the "Optimize & Upload" button doesn't linger
-    // when the user re-picks a non-EPUB after having ticked Optimize for an EPUB.
-    const cb = document.getElementById("convertBeforeUpload");
-    if (cb && cb.checked) {
-      cb.checked = false;
-      toggleConvertOptions();
-    }
+    uploadBtn.textContent = "Upload";
+    uploadBtn.classList.remove("optimize");
+    document.getElementById("convertInfo").style.display = "none";
+    document.getElementById("convertWarning").style.display = "none";
     if (files.length === 0) clearImagePicker();
   }
 
@@ -1426,7 +1478,10 @@ let operationCancelled = false; // Set by Cancel to stop conversion loops and up
 let uploadGeneration = 0; // Incremented each uploadFile() call; guards stale restoreAfterCancel()
 let currentUploadWs = null; // Active WebSocket reference for external abort
 let currentUploadXhr = null; // Active XHR reference for external abort
-const WS_PORT = 81;
+// On-device HTTP uses port 80 and WebSocket uses 81. The simulator maps the
+// same adjacent-port contract to an unprivileged host pair such as 8080/8081.
+const HTTP_PORT = Number(window.location.port || 80);
+const WS_PORT = HTTP_PORT + 1;
 const WS_CHUNK_SIZE = 4096; // 4KB chunks - smaller for ESP32 stability
 
 // ============================================================================
@@ -1445,6 +1500,7 @@ const DEFAULT_MAX_WIDTH = DEVICE_PROFILES[DEFAULT_DEVICE].width;
 const DEFAULT_MAX_HEIGHT = DEVICE_PROFILES[DEFAULT_DEVICE].height;
 const DEFAULT_JPEG_QUALITY = 85;
 const DEFAULT_ENABLE_GRAYSCALE = true;
+const X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE = 1500;
 // Note: Overlap is now always centered distribution (min 5%)
 
 // Dynamic conversion settings (updated by UI)
@@ -1457,6 +1513,103 @@ let JPEG_QUALITY = DEFAULT_JPEG_QUALITY;
 let ENABLE_GRAYSCALE = DEFAULT_ENABLE_GRAYSCALE;
 let HANDEDNESS = "right"; // 'right' = clockwise (right-handed), 'left' = counter-clockwise (left-handed)
 let OVERLAP_PERCENT = 5; // Minimum overlap percentage for splits (5%, 10%, 15%)
+const UPLOAD_SETTINGS_STORAGE_KEY = "crossink.files.uploadSettings.v1";
+const DEFAULT_UPLOAD_SETTINGS = Object.freeze({
+  convertBeforeUpload: false,
+  renameFromMetadata: false,
+  splitLongSections: true,
+  frostClean: true,
+  epubImageProfile: "natural",
+  epubGamma: 100,
+  epubContrast: 12,
+  epubSharpness: 30,
+  epubAutoLevels: true,
+  quality: DEFAULT_JPEG_QUALITY,
+  referenceCharacters: X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE,
+  deviceTarget: "auto",
+  handedness: "right",
+  overlap: 5,
+  exportLog: false,
+});
+let suppressUploadSettingsSave = false;
+
+function getCurrentUploadSettings() {
+  return {
+    convertBeforeUpload: !!document.getElementById("convertBeforeUpload")?.checked,
+    renameFromMetadata: !!document.getElementById("renameFromMetadataToggle")?.checked,
+    splitLongSections: !!document.getElementById("splitLongSectionsToggle")?.checked,
+    frostClean: !!document.getElementById("frostCleanToggle")?.checked,
+    epubImageProfile: document.getElementById("epubImageProfile")?.value || "natural",
+    epubGamma: parseInt(document.getElementById("epubGamma")?.value || "100", 10),
+    epubContrast: parseInt(document.getElementById("epubContrast")?.value || "12", 10),
+    epubSharpness: parseInt(document.getElementById("epubSharpness")?.value || "30", 10),
+    epubAutoLevels: !!document.getElementById("epubAutoLevelsToggle")?.checked,
+    quality: parseInt(document.getElementById("qualitySlider")?.value || JPEG_QUALITY, 10),
+    referenceCharacters: parseInt(
+      document.getElementById("referenceCharactersInput")?.value || X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE,
+      10,
+    ),
+    deviceTarget: DEVICE_TARGET,
+    handedness: HANDEDNESS,
+    overlap: OVERLAP_PERCENT,
+    exportLog: !!document.getElementById("export-log-checkbox")?.checked,
+  };
+}
+
+function applyUploadSettings(settings = {}) {
+  const merged = { ...DEFAULT_UPLOAD_SETTINGS, ...settings };
+  suppressUploadSettingsSave = true;
+  try {
+    document.getElementById("convertBeforeUpload").checked = !!merged.convertBeforeUpload;
+    document.getElementById("renameFromMetadataToggle").checked = !!merged.renameFromMetadata;
+    document.getElementById("splitLongSectionsToggle").checked = !!merged.splitLongSections;
+    document.getElementById("frostCleanToggle").checked = !!merged.frostClean;
+    document.getElementById("epubAutoLevelsToggle").checked = !!merged.epubAutoLevels;
+    document.getElementById("export-log-checkbox").checked = !!merged.exportLog;
+    document.getElementById("rememberUploadSettings").checked = !!settings.rememberSettings;
+    document.getElementById("referenceCharactersInput").value = normalizedReferenceCharactersPerPage(
+      merged.referenceCharacters,
+    );
+
+    setQualityPreset(Math.max(1, Math.min(95, parseInt(merged.quality, 10) || DEFAULT_JPEG_QUALITY)));
+    const imageProfile = merged.epubImageProfile in EPUB_IMAGE_PROFILES ? merged.epubImageProfile : "natural";
+    document.getElementById("epubImageProfile").value = imageProfile;
+    document.getElementById("epubGamma").value = Math.max(70, Math.min(135, parseInt(merged.epubGamma, 10) || 100));
+    document.getElementById("epubContrast").value = Math.max(0, Math.min(40, parseInt(merged.epubContrast, 10) || 0));
+    document.getElementById("epubSharpness").value = Math.max(0, Math.min(100, parseInt(merged.epubSharpness, 10) || 0));
+    updateEpubToneControls();
+    setDeviceTarget(["auto", "X3", "X4"].includes(merged.deviceTarget) ? merged.deviceTarget : "auto");
+    setHandedness(merged.handedness === "left" ? "left" : "right");
+    setOverlap([5, 10, 15].includes(Number(merged.overlap)) ? Number(merged.overlap) : 5);
+    toggleConvertOptions();
+  } finally {
+    suppressUploadSettingsSave = false;
+  }
+}
+
+function restoreUploadSettingsFromStorage() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(UPLOAD_SETTINGS_STORAGE_KEY) || "null");
+    applyUploadSettings(saved?.rememberSettings ? saved : undefined);
+  } catch (error) {
+    console.warn("Could not read remembered upload settings:", error);
+    applyUploadSettings();
+  }
+}
+
+function updateUploadSettingsPersistence() {
+  if (suppressUploadSettingsSave) return;
+  try {
+    if (!document.getElementById("rememberUploadSettings")?.checked) {
+      localStorage.removeItem(UPLOAD_SETTINGS_STORAGE_KEY);
+      return;
+    }
+    const settings = { ...getCurrentUploadSettings(), rememberSettings: true };
+    localStorage.setItem(UPLOAD_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  } catch (error) {
+    console.warn("Could not save upload settings:", error);
+  }
+}
 
 // ============================================================================
 // Image Picker State Management
@@ -1512,6 +1665,7 @@ function applyDeviceTarget() {
   ACTIVE_DEVICE = resolved;
   MAX_WIDTH = profile.width;
   MAX_HEIGHT = profile.height;
+  syncMangaDisplay();
 
   const summary = document.getElementById("convertSizeSummary");
   if (summary) {
@@ -1542,6 +1696,7 @@ function applyDeviceTarget() {
 function setDeviceTarget(value) {
   DEVICE_TARGET = value;
   applyDeviceTarget();
+  updateUploadSettingsPersistence();
 }
 
 // Batch logging system for multiple files
@@ -1891,7 +2046,7 @@ function exportLogToFile(filename = null, isBatch = false) {
   }
   // Extract text from log entries
   const entries = logContainer.querySelectorAll(".log-entry");
-  let logText = `CrossInk Reader ${crosspointVersion} - EPUB Conversion Log\n`;
+  let logText = `FrostInk ${crosspointVersion} - EPUB Conversion Log\n`;
   logText += `Generated: ${new Date().toLocaleString()}\n`;
   logText += `${"=".repeat(60)}\n\n`;
 
@@ -1945,7 +2100,10 @@ const DEFENSIVE_STYLE =
   '<style type="text/css">img,svg{max-width:100%;height:auto}body{overflow-wrap:break-word}table{max-width:100%;table-layout:fixed}pre,code{white-space:pre-wrap;word-wrap:break-word}*{box-sizing:border-box}</style>';
 const X_LOCATION_MANIFEST_PATH = "META-INF/x-locations.json";
 const X_LOCATION_WORDS_PER_UNIT = 64;
-const X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE = 1500;
+const SECTION_SPLIT_WORD_THRESHOLD = 8000;
+const SECTION_SPLIT_BYTE_THRESHOLD = 32768;
+const SECTION_SPLIT_HARD_BYTE_LIMIT = 49152;
+const SECTION_SPLIT_SUFFIX_RE = /__ci_section_\d{3}(?=\.[^.]+$)/i;
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
 const OPF_NS = "http://www.idpf.org/2007/opf";
 const DEFLATE_OPTS = { compression: "DEFLATE", compressionOptions: { level: 8 }, createFolders: false };
@@ -2085,6 +2243,110 @@ async function findOPFPath(zip) {
   return fallback;
 }
 
+function sanitizeMetadataFilenamePart(value) {
+  const text = String(value || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return (text.normalize ? text.normalize("NFC") : text)
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[. ]+/g, "")
+    .replace(/[. ]+$/g, "")
+    .trim();
+}
+
+function buildMetadataFilename(title, author) {
+  title = sanitizeMetadataFilenamePart(title);
+  author = sanitizeMetadataFilenamePart(author);
+  if (!title) return "";
+  let base = author ? `${title} - ${author}` : title;
+  if (base.length > 180) {
+    base =
+      base
+        .substring(0, 180)
+        .replace(/\s+\S*$/g, "")
+        .trim() || base.substring(0, 180).trim();
+  }
+  return `${base}.epub`;
+}
+
+async function getMetadataFilenameForEpub(file) {
+  if (typeof JSZip === "undefined") return "";
+  const zip = await JSZip.loadAsync(file);
+  const opfPath = await findOPFPath(zip);
+  if (!opfPath || !zip.files[opfPath]) return "";
+
+  const doc = new DOMParser().parseFromString(await safeReadText(zip.files[opfPath]), "application/xml");
+  if (doc.querySelector("parsererror")) return "";
+
+  const title = doc.getElementsByTagNameNS("*", "title")[0]?.textContent || "";
+  const creators = Array.from(doc.getElementsByTagNameNS("*", "creator"));
+  const getCreatorRole = (element) =>
+    (
+      element.getAttribute("role") ||
+      element.getAttribute("opf:role") ||
+      element.getAttributeNS("http://www.idpf.org/2007/opf", "role") ||
+      ""
+    ).toLowerCase();
+  const authorElement =
+    creators.find((element) => getCreatorRole(element) === "aut") ||
+    creators.find((element) => !getCreatorRole(element));
+  const authorText = authorElement?.textContent?.trim();
+  const author =
+    authorText ||
+    authorElement?.getAttribute("file-as") ||
+    authorElement?.getAttribute("opf:file-as") ||
+    authorElement?.getAttributeNS("http://www.idpf.org/2007/opf", "file-as") ||
+    "";
+  return buildMetadataFilename(title, author);
+}
+
+async function maybeRenameEbookFile(file) {
+  const renameToggle = document.getElementById("renameFromMetadataToggle");
+  if (!renameToggle || !renameToggle.checked || !file.name.toLowerCase().endsWith(".epub")) return file;
+
+  try {
+    const metadataName = await getMetadataFilenameForEpub(file);
+    if (!metadataName || metadataName === file.name) return file;
+    return new File([file], metadataName, {
+      type: file.type || "application/epub+zip",
+      lastModified: file.lastModified,
+    });
+  } catch (error) {
+    console.warn("Could not rename EPUB from metadata:", error);
+    return file;
+  }
+}
+
+function reserveAvailableUploadFilename(fileName, usedFileNames) {
+  const normalize = (name) => name.toLowerCase();
+  if (!usedFileNames.has(normalize(fileName))) {
+    usedFileNames.add(normalize(fileName));
+    return fileName;
+  }
+
+  const dotIndex = fileName.lastIndexOf(".");
+  const extensionIndex = dotIndex > 0 ? dotIndex : fileName.length;
+  const baseName = fileName.substring(0, extensionIndex);
+  const extension = fileName.substring(extensionIndex);
+  let nextSuffix = 2;
+  let candidateName;
+  do {
+    candidateName = `${baseName} (${nextSuffix})${extension}`;
+    nextSuffix++;
+  } while (usedFileNames.has(normalize(candidateName)));
+
+  usedFileNames.add(normalize(candidateName));
+  return candidateName;
+}
+
+async function fetchExistingUploadNames() {
+  const response = await fetch(`/api/files?path=${encodeURIComponent(currentPath)}&_=${Date.now()}`);
+  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
+  const entries = await response.json();
+  return new Set(entries.map((entry) => entry.name.toLowerCase()));
+}
+
 /**
  * Resolve a relative href against a base file path.
  * Handles multiple ../, ./, absolute /, and bare relative paths.
@@ -2127,13 +2389,16 @@ function renamedImageSrc(src, xhtmlPath, renamed, splitImages = {}) {
 
 function rewriteImageSrcReferences(content, xhtmlPath, renamed, splitImages = {}) {
   let changed = false;
-  const rewritten = content.replace(/(<(?:\w+:)?img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2/gi, (match, prefix, quote, src) => {
-    const renamedSrc = renamedImageSrc(src, xhtmlPath, renamed, splitImages);
-    if (!renamedSrc.changed) return match;
+  const rewritten = content.replace(
+    /(<(?:\w+:)?img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2/gi,
+    (match, prefix, quote, src) => {
+      const renamedSrc = renamedImageSrc(src, xhtmlPath, renamed, splitImages);
+      if (!renamedSrc.changed) return match;
 
-    changed = true;
-    return `${prefix}${quote}${renamedSrc.src}${quote}`;
-  });
+      changed = true;
+      return `${prefix}${quote}${renamedSrc.src}${quote}`;
+    },
+  );
 
   return { content: rewritten, changed };
 }
@@ -2380,6 +2645,342 @@ function countReferenceCharacters(text) {
   return Array.from(text.replace(/\s+/g, " ").trim()).length;
 }
 
+function utf8ByteLength(text) {
+  return new TextEncoder().encode(text).length;
+}
+
+function isSafeSectionSplitElement(node) {
+  if (!node || node.nodeType !== Node.ELEMENT_NODE) return true;
+  return [
+    "p",
+    "div",
+    "section",
+    "article",
+    "aside",
+    "blockquote",
+    "ul",
+    "ol",
+    "li",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+  ].includes(localName(node));
+}
+
+function isHeadingElement(node) {
+  return node && node.nodeType === Node.ELEMENT_NODE && /^h[1-6]$/i.test(localName(node));
+}
+
+function isIgnorableSectionSplitNode(node) {
+  return node?.nodeType === Node.TEXT_NODE && !(node.textContent || "").trim();
+}
+
+function chunkHasReaderContent(nodes) {
+  const visit = (node, hidden) => {
+    if (node.nodeType === Node.TEXT_NODE) return !hidden && !!(node.textContent || "").trim();
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    const name = localName(node);
+    const nextHidden =
+      hidden || node.hasAttribute("data-AmznRemoved-M8") || ["script", "style", "svg", "metadata"].includes(name);
+    if (nextHidden) return false;
+    if (name === "img") return true;
+    return Array.from(node.childNodes).some((child) => visit(child, nextHidden));
+  };
+  return nodes.some((node) => visit(node, false));
+}
+
+function shouldKeepSectionSplitCluster(node) {
+  if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+  const name = localName(node);
+  return ["table", "figure", "svg"].includes(name) || !!node.querySelector?.("table,figure,svg");
+}
+
+function isAtomicSectionSplitContainer(node) {
+  return node?.nodeType === Node.ELEMENT_NODE && ["table", "figure", "svg"].includes(localName(node));
+}
+
+function findSectionSplitContainer(body) {
+  let container = body;
+  const childPath = [];
+  while (true) {
+    const children = Array.from(container.childNodes);
+    const elementChildren = children
+      .map((child, index) => ({ child, index }))
+      .filter(({ child }) => child.nodeType === Node.ELEMENT_NODE);
+    if (elementChildren.length >= 2) return { container, childPath };
+    if (elementChildren.length !== 1 || isAtomicSectionSplitContainer(elementChildren[0].child)) return null;
+    childPath.push(elementChildren[0].index);
+    container = elementChildren[0].child;
+  }
+}
+
+function makeSectionSplitPath(path, partIndex) {
+  if (partIndex === 0) return path;
+  const dot = path.lastIndexOf(".");
+  const suffix = `__ci_section_${String(partIndex + 1).padStart(3, "0")}`;
+  return dot > 0 ? `${path.substring(0, dot)}${suffix}${path.substring(dot)}` : `${path}${suffix}.xhtml`;
+}
+
+function splitBaseHref(href) {
+  return href.replace(SECTION_SPLIT_SUFFIX_RE, "");
+}
+
+function readerSectionIdentity(content) {
+  const doc = new DOMParser().parseFromString(content, "application/xhtml+xml");
+  if (doc.querySelector("parsererror") || !doc.body) return null;
+  const id = doc.body.getAttribute("id") || "";
+  const title = doc.querySelector("title")?.textContent?.trim() || "";
+  return id && title ? `${id}\u0000${title}` : null;
+}
+
+function hasReaderContent(content) {
+  const doc = new DOMParser().parseFromString(content, "application/xhtml+xml");
+  if (doc.querySelector("parsererror") || !doc.body) return true;
+  const body = doc.body.cloneNode(true);
+  body.querySelectorAll("script,style,svg,metadata,[data-AmznRemoved-M8]").forEach((node) => node.remove());
+  return !!(body.textContent || "").trim() || !!body.querySelector("img");
+}
+
+function collapseReaderEmptySpineItems(xhtmlFiles, opfContent, opfPath) {
+  const doc = new DOMParser().parseFromString(opfContent, "application/xml");
+  const redirects = new Map();
+  if (doc.querySelector("parsererror")) return { opfContent, redirects };
+  const manifestById = new Map(
+    Array.from(doc.getElementsByTagNameNS("*", "item")).map((item) => [item.getAttribute("id"), item]),
+  );
+  const spine = doc.getElementsByTagNameNS("*", "spine")[0];
+  if (!spine) return { opfContent, redirects };
+  const refs = Array.from(spine.getElementsByTagNameNS("*", "itemref"));
+  for (let index = 0; index + 1 < refs.length; index++) {
+    const item = manifestById.get(refs[index].getAttribute("idref"));
+    const nextItem = manifestById.get(refs[index + 1].getAttribute("idref"));
+    const href = item?.getAttribute("href");
+    const nextHref = nextItem?.getAttribute("href");
+    if (!href || !nextHref) continue;
+    const path = resolvePath(opfPath, decodeHref(href.split("#")[0]));
+    const nextPath = resolvePath(opfPath, decodeHref(nextHref.split("#")[0]));
+    const content = xhtmlFiles[path];
+    const nextContent = xhtmlFiles[nextPath];
+    if (!content || !nextContent || hasReaderContent(content) || !hasReaderContent(nextContent)) continue;
+    const identity = readerSectionIdentity(content);
+    if (!identity || identity !== readerSectionIdentity(nextContent)) continue;
+    redirects.set(path, nextPath);
+    spine.removeChild(refs[index]);
+  }
+  return { opfContent: safeSerialize(doc, opfContent), redirects };
+}
+
+function rewriteCollapsedSpineReferences(content, sourcePath, redirects) {
+  if (redirects.size === 0) return content;
+  const doc = new DOMParser().parseFromString(content, "application/xml");
+  if (doc.querySelector("parsererror")) return content;
+  let changed = false;
+  for (const element of Array.from(doc.getElementsByTagName("*"))) {
+    for (const attribute of ["href", "src", "xlink:href"]) {
+      const value = element.getAttribute(attribute);
+      if (!value || value.startsWith("#") || /^[a-z][a-z0-9+.-]*:/i.test(value)) continue;
+      const [href, fragment = ""] = value.split(/#(.*)/s, 2);
+      const target = redirects.get(resolvePath(sourcePath, decodeHref(href)));
+      if (!target) continue;
+      element.setAttribute(attribute, `${relativeZipPath(sourcePath, target)}${fragment ? `#${fragment}` : ""}`);
+      changed = true;
+    }
+  }
+  return changed ? safeSerialize(doc, content) : content;
+}
+
+function splitLongXhtmlSections(xhtmlFiles, opfContent, opfPath, enabled) {
+  if (!enabled) return { files: xhtmlFiles, splitSections: {}, sourceSpineMap: null };
+
+  const parser = new DOMParser();
+  const serializer = new XMLSerializer();
+  const out = {};
+  const splitSections = {};
+  const originalSpineHrefs = parseOpfSpineHrefs(opfContent, opfPath);
+  const spinePaths = new Set(originalSpineHrefs);
+  const sourceByHref = {};
+  originalSpineHrefs.forEach((href, sourceSpineIndex) => {
+    sourceByHref[href] = { sourceSpineIndex };
+  });
+
+  for (const [path, content] of Object.entries(xhtmlFiles)) {
+    if (!spinePaths.has(path)) {
+      out[path] = content;
+      continue;
+    }
+    const totalWords = countLocationWords(extractLocationText(content));
+    const totalBytes = utf8ByteLength(content);
+    if (totalWords <= SECTION_SPLIT_WORD_THRESHOLD && totalBytes <= SECTION_SPLIT_BYTE_THRESHOLD) {
+      out[path] = content;
+      continue;
+    }
+
+    const doc = parser.parseFromString(content, "application/xhtml+xml");
+    if (doc.querySelector("parsererror") || !doc.body) {
+      out[path] = content;
+      continue;
+    }
+    const splitContainer = findSectionSplitContainer(doc.body);
+    if (!splitContainer) {
+      out[path] = content;
+      continue;
+    }
+    const splitChildren = Array.from(splitContainer.container.childNodes);
+    const fixedBytes = Math.max(
+      0,
+      totalBytes - splitChildren.reduce((sum, child) => sum + utf8ByteLength(serializer.serializeToString(child)), 0),
+    );
+
+    const chunks = [];
+    let current = [];
+    let currentWords = 0;
+    let currentBytes = fixedBytes;
+    const flush = () => {
+      if (current.length === 0) return;
+      chunks.push(current);
+      current = [];
+      currentWords = 0;
+      currentBytes = fixedBytes;
+    };
+
+    for (const child of splitChildren) {
+      const childWords = countLocationWords(child.textContent || "");
+      const childBytes = utf8ByteLength(serializer.serializeToString(child));
+      const lastContentNode = [...current].reverse().find((node) => !isIgnorableSectionSplitNode(node));
+      const wouldExceed =
+        !!lastContentNode &&
+        (currentWords + childWords > SECTION_SPLIT_WORD_THRESHOLD ||
+          currentBytes + childBytes > SECTION_SPLIT_BYTE_THRESHOLD);
+      const canBreakBefore =
+        !!lastContentNode &&
+        isSafeSectionSplitElement(child) &&
+        !shouldKeepSectionSplitCluster(child) &&
+        !isHeadingElement(lastContentNode);
+      if (wouldExceed && canBreakBefore) flush();
+
+      current.push(child);
+      currentWords += childWords;
+      currentBytes += childBytes;
+
+      const canBreakAfter =
+        !isIgnorableSectionSplitNode(child) &&
+        isSafeSectionSplitElement(child) &&
+        !shouldKeepSectionSplitCluster(child) &&
+        !isHeadingElement(child);
+      if (currentBytes >= SECTION_SPLIT_HARD_BYTE_LIMIT && canBreakAfter) flush();
+    }
+    flush();
+    const mergedChunks = [];
+    let pending = [];
+    for (const chunk of chunks) {
+      if (chunkHasReaderContent(chunk)) {
+        mergedChunks.push([...pending, ...chunk]);
+        pending = [];
+      } else {
+        pending.push(...chunk);
+      }
+    }
+    if (pending.length && mergedChunks.length) mergedChunks[mergedChunks.length - 1].push(...pending);
+    chunks.splice(0, chunks.length, ...mergedChunks);
+
+    if (chunks.length < 2) {
+      out[path] = content;
+      continue;
+    }
+
+    splitSections[path] = [];
+    const tagOffsets = new Map();
+    chunks.forEach((chunk, partIndex) => {
+      const partPath = makeSectionSplitPath(path, partIndex);
+      const partDoc = doc.cloneNode(true);
+      let partContainer = partDoc.body;
+      for (const childIndex of splitContainer.childPath) partContainer = partContainer.childNodes[childIndex];
+      while (partContainer.firstChild) partContainer.removeChild(partContainer.firstChild);
+      for (const node of chunk) partContainer.appendChild(partDoc.importNode(node, true));
+      out[partPath] = safeSerialize(partDoc, content);
+      splitSections[path].push(partPath);
+      const rangesByName = new Map();
+      for (const node of chunk) {
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        const name = localName(node);
+        const range = rangesByName.get(name) || { name, offset: tagOffsets.get(name) || 0, count: 0 };
+        range.count++;
+        rangesByName.set(name, range);
+        tagOffsets.set(name, (tagOffsets.get(name) || 0) + 1);
+      }
+      sourceByHref[partPath] = {
+        sourceSpineIndex: originalSpineHrefs.indexOf(path),
+        containerDepth: splitContainer.childPath.length,
+        childRanges: Array.from(rangesByName.values()),
+      };
+    });
+  }
+
+  const hasSplits = Object.keys(splitSections).length > 0;
+  return {
+    files: out,
+    splitSections,
+    sourceSpineMap: hasSplits ? { version: 1, spineCount: originalSpineHrefs.length, sourceByHref } : null,
+  };
+}
+
+function addSplitSectionsToOpf(opfContent, opfPath, splitSections) {
+  if (Object.keys(splitSections).length === 0) return opfContent;
+
+  const doc = new DOMParser().parseFromString(opfContent, "application/xml");
+  if (doc.querySelector("parsererror")) return opfContent;
+  const manifest = doc.getElementsByTagNameNS("*", "manifest")[0];
+  const spine = doc.getElementsByTagNameNS("*", "spine")[0];
+  if (!manifest || !spine) return opfContent;
+
+  const byPath = new Map();
+  const items = Array.from(doc.getElementsByTagNameNS("*", "item"));
+  for (const item of items) {
+    const id = item.getAttribute("id");
+    const href = item.getAttribute("href");
+    if (id && href) byPath.set(resolvePath(opfPath, decodeHref(href.split("#")[0])), { id, item });
+  }
+  const usedIds = new Set(items.map((item) => item.getAttribute("id") || ""));
+
+  for (const [originalPath, parts] of Object.entries(splitSections)) {
+    const original = byPath.get(originalPath);
+    if (!original || parts.length < 2) continue;
+
+    const addedIds = [];
+    for (let index = 1; index < parts.length; index++) {
+      let id = `${original.id}-ci-${index + 1}`;
+      while (usedIds.has(id)) id += "x";
+      usedIds.add(id);
+
+      const item = doc.createElementNS(manifest.namespaceURI || OPF_NS, "item");
+      item.setAttribute("id", id);
+      item.setAttribute("href", relativeZipPath(opfPath, parts[index]));
+      item.setAttribute("media-type", "application/xhtml+xml");
+      manifest.appendChild(item);
+      addedIds.push(id);
+    }
+
+    const itemref = Array.from(doc.getElementsByTagNameNS("*", "itemref")).find(
+      (ref) => ref.getAttribute("idref") === original.id,
+    );
+    if (!itemref) continue;
+    let insertAfter = itemref;
+    for (const id of addedIds) {
+      const ref = doc.createElementNS(spine.namespaceURI || OPF_NS, "itemref");
+      ref.setAttribute("idref", id);
+      if (insertAfter.nextSibling) spine.insertBefore(ref, insertAfter.nextSibling);
+      else spine.appendChild(ref);
+      insertAfter = ref;
+    }
+  }
+
+  return safeSerialize(doc, opfContent);
+}
+
 function resolveXhtmlContentForLocation(path, xhtmlFiles) {
   if (xhtmlFiles[path]) return xhtmlFiles[path];
   const decoded = decodeHref(path);
@@ -2396,12 +2997,25 @@ function normalizedReferenceCharactersPerPage(value) {
   return Number.isFinite(parsed) ? Math.max(1, Math.min(10000, parsed)) : X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE;
 }
 
-function buildXLocationManifest(opfContent, opfPath, xhtmlFiles, charactersPerReferencePage = X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE) {
+function buildXLocationManifest(
+  opfContent,
+  opfPath,
+  xhtmlFiles,
+  charactersPerReferencePage = X_DEFAULT_REFERENCE_CHARACTERS_PER_PAGE,
+  sourceSpineMap = null,
+) {
   charactersPerReferencePage = normalizedReferenceCharactersPerPage(charactersPerReferencePage);
   const spineHrefs = parseOpfSpineHrefs(opfContent, opfPath);
   if (spineHrefs.length === 0) return null;
 
   const spine = [];
+  const splitBases = new Set(spineHrefs.map(splitBaseHref).filter((base, index) => base !== spineHrefs[index]));
+  const groupByBase = new Map(
+    Array.from(splitBases)
+      .sort()
+      .map((base, index) => [base, index]),
+  );
+  const chapterGroups = new Map();
   let totalWords = 0;
   let totalCharacters = 0;
   let nextLocation = 1;
@@ -2419,7 +3033,7 @@ function buildXLocationManifest(opfContent, opfPath, xhtmlFiles, charactersPerRe
     const endReferencePage =
       characterCount > 0 ? Math.ceil((totalCharacters + characterCount) / charactersPerReferencePage) : 0;
 
-    spine.push({
+    const spineEntry = {
       index,
       href,
       wordStart: totalWords,
@@ -2430,14 +3044,47 @@ function buildXLocationManifest(opfContent, opfPath, xhtmlFiles, charactersPerRe
       endLocation,
       startReferencePage,
       endReferencePage,
-    });
+    };
+    const baseHref = splitBaseHref(href);
+    const chapterGroup = groupByBase.get(baseHref);
+    if (chapterGroup !== undefined) {
+      spineEntry.chapterGroup = chapterGroup;
+      const group = chapterGroups.get(chapterGroup) || {
+        index: chapterGroup,
+        title: basename(baseHref).replace(/\.[^.]+$/, ""),
+        firstSpineIndex: index,
+        lastSpineIndex: index,
+        startLocation,
+        endLocation,
+        wordStart: totalWords,
+        wordCount: 0,
+        characterStart: totalCharacters,
+        characterCount: 0,
+        referencePageStart: startReferencePage,
+        referencePageEnd: endReferencePage,
+      };
+      group.firstSpineIndex = Math.min(group.firstSpineIndex, index);
+      group.lastSpineIndex = Math.max(group.lastSpineIndex, index);
+      if (startLocation > 0 && (group.startLocation === 0 || startLocation < group.startLocation)) {
+        group.startLocation = startLocation;
+      }
+      group.endLocation = Math.max(group.endLocation, endLocation);
+      group.wordCount += wordCount;
+      group.characterCount += characterCount;
+      if (startReferencePage > 0 && (group.referencePageStart === 0 || startReferencePage < group.referencePageStart)) {
+        group.referencePageStart = startReferencePage;
+      }
+      group.referencePageEnd = Math.max(group.referencePageEnd, endReferencePage);
+      chapterGroups.set(chapterGroup, group);
+    }
+    spine.push(spineEntry);
 
     totalWords += wordCount;
     totalCharacters += characterCount;
     nextLocation += locationCount;
   }
 
-  return {
+  const manifest = {
     format: "x-locations",
     version: 1,
     generator: "crossink-web-uploader",
@@ -2451,6 +3098,20 @@ function buildXLocationManifest(opfContent, opfPath, xhtmlFiles, charactersPerRe
     totalReferencePages: Math.ceil(totalCharacters / charactersPerReferencePage),
     spine,
   };
+  if (chapterGroups.size > 0) {
+    manifest.chapterGroups = Array.from(chapterGroups.values()).sort((a, b) => a.index - b.index);
+  }
+  if (sourceSpineMap) {
+    const mappedSpine = spineHrefs.map((href, index) => ({ index, ...sourceSpineMap.sourceByHref[href] }));
+    if (mappedSpine.every((entry) => Number.isInteger(entry.sourceSpineIndex))) {
+      manifest.sourceSpineMap = {
+        version: sourceSpineMap.version,
+        spineCount: sourceSpineMap.spineCount,
+        spine: mappedSpine,
+      };
+    }
+  }
+  return manifest;
 }
 
 /**
@@ -2884,18 +3545,80 @@ function flattenCanvasAlpha(ctx, width, height) {
   ctx.putImageData(imageData, 0, 0);
 }
 
-// Apply grayscale to canvas image data
+function getEpubToneSettings() {
+  return {
+    gamma: Math.max(0.7, Math.min(1.35, parseInt(document.getElementById("epubGamma")?.value || "100", 10) / 100)),
+    contrast: Math.max(0, Math.min(0.4, parseInt(document.getElementById("epubContrast")?.value || "12", 10) / 100)),
+    sharpness: Math.max(0, Math.min(1, parseInt(document.getElementById("epubSharpness")?.value || "30", 10) / 100)),
+    autoLevels: !!document.getElementById("epubAutoLevelsToggle")?.checked,
+  };
+}
+
+function percentileFromHistogram(histogram, total, percentile) {
+  const target = total * percentile;
+  let seen = 0;
+  for (let value = 0; value < histogram.length; value++) {
+    seen += histogram[value];
+    if (seen >= target) return value;
+  }
+  return 255;
+}
+
+function sharpenGrayscaleImageData(data, width, height, amount) {
+  if (amount <= 0 || width < 3 || height < 3) return;
+  const source = new Uint8ClampedArray(data);
+  const strength = amount * 0.9;
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const index = (y * width + x) * 4;
+      const blur =
+        (source[index - 4] + source[index + 4] + source[index - width * 4] + source[index + width * 4]) / 4;
+      const sharpened = Math.max(0, Math.min(255, Math.round(source[index] + (source[index] - blur) * strength)));
+      data[index] = sharpened;
+      data[index + 1] = sharpened;
+      data[index + 2] = sharpened;
+    }
+  }
+}
+
+// Apply a panel-oriented grayscale/tone pipeline after the final resize.
 function applyGrayscale(ctx, width, height) {
   flattenCanvasAlpha(ctx, width, height);
   if (!ENABLE_GRAYSCALE) return;
   const imageData = ctx.getImageData(0, 0, width, height);
   const data = imageData.data;
+  const settings = getEpubToneSettings();
+  const histogram = new Uint32Array(256);
   for (let i = 0; i < data.length; i += 4) {
     const gray = Math.round(data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114);
+    histogram[gray]++;
     data[i] = gray;
     data[i + 1] = gray;
     data[i + 2] = gray;
   }
+  let blackPoint = 0;
+  let whitePoint = 255;
+  if (settings.autoLevels) {
+    const total = width * height;
+    const candidateBlack = percentileFromHistogram(histogram, total, 0.008);
+    const candidateWhite = percentileFromHistogram(histogram, total, 0.992);
+    if (candidateWhite - candidateBlack >= 48) {
+      blackPoint = candidateBlack;
+      whitePoint = candidateWhite;
+    }
+  }
+  const range = Math.max(1, whitePoint - blackPoint);
+  const contrastScale = 1 + settings.contrast;
+  for (let i = 0; i < data.length; i += 4) {
+    let normalized = Math.max(0, Math.min(1, (data[i] - blackPoint) / range));
+    normalized = Math.max(0, Math.min(1, (normalized - 0.5) * contrastScale + 0.5));
+    normalized = Math.pow(normalized, 1 / settings.gamma);
+    const adjusted = Math.round(normalized * 255);
+    data[i] = adjusted;
+    data[i + 1] = adjusted;
+    data[i + 2] = adjusted;
+  }
+  sharpenGrayscaleImageData(data, width, height, settings.sharpness);
   ctx.putImageData(imageData, 0, 0);
 }
 
@@ -3353,10 +4076,112 @@ function imageMimeType(filename) {
   return "image/jpeg";
 }
 
+const FROST_CLEAN_STYLE = `<style type="text/css" data-frostink="clean">
+html,body{background:#fff!important;color:#000!important;max-width:100%!important}
+body{margin:0!important;padding:0!important;font-size:1em!important;line-height:1.42!important}
+p{max-width:100%!important;line-height:1.42!important;widows:2;orphans:2;hyphens:auto}
+h1,h2,h3,h4,h5,h6{max-width:100%!important;line-height:1.18!important;text-indent:0!important;page-break-after:avoid;break-after:avoid}
+h1{font-size:1.55em!important}h2{font-size:1.35em!important}h3{font-size:1.18em!important}
+blockquote{margin-left:1em!important;margin-right:.5em!important}
+pre,code{white-space:pre-wrap!important;overflow-wrap:anywhere}
+img,svg{max-width:100%!important;height:auto!important;object-fit:contain}
+[class*="dropcap" i],[class*="drop-cap" i],[class*="initial" i]{float:none!important;font-size:1em!important;line-height:inherit!important;margin:0!important}
+*{max-width:100%;box-sizing:border-box;background-image:none!important}
+</style>`;
+
+const FROST_HOSTILE_CSS_PROPERTIES = new Set([
+  "background",
+  "background-color",
+  "background-image",
+  "color",
+  "font-family",
+  "font-size",
+  "height",
+  "letter-spacing",
+  "line-height",
+  "max-height",
+  "max-width",
+  "min-height",
+  "min-width",
+  "position",
+  "text-shadow",
+  "width",
+  "word-spacing",
+]);
+
+function sanitizeFrostStyleAttribute(styleText) {
+  return String(styleText || "")
+    .split(";")
+    .map((declaration) => declaration.trim())
+    .filter(Boolean)
+    .filter((declaration) => {
+      const colon = declaration.indexOf(":");
+      if (colon < 0) return false;
+      const property = declaration.slice(0, colon).trim().toLowerCase();
+      return !FROST_HOSTILE_CSS_PROPERTIES.has(property) && property !== "float" && property !== "columns";
+    })
+    .join(";");
+}
+
+function normalizeFrostText(text) {
+  return String(text || "")
+    .replace(/\uFB00/g, "ff")
+    .replace(/\uFB01/g, "fi")
+    .replace(/\uFB02/g, "fl")
+    .replace(/\uFB03/g, "ffi")
+    .replace(/\uFB04/g, "ffl");
+}
+
+function cleanFrostXhtml(content) {
+  try {
+    const whitespaceGuard = protectWhitespaceOnlyTextNodes(content);
+    const doc = new DOMParser().parseFromString(whitespaceGuard.content, "application/xhtml+xml");
+    if (doc.querySelector("parsererror")) throw new Error("XHTML parse failed");
+
+    for (const element of doc.querySelectorAll("[style]")) {
+      const cleaned = sanitizeFrostStyleAttribute(element.getAttribute("style"));
+      if (cleaned) element.setAttribute("style", cleaned);
+      else element.removeAttribute("style");
+    }
+    for (const element of doc.querySelectorAll("body,[bgcolor],[background],[color],font")) {
+      element.removeAttribute("bgcolor");
+      element.removeAttribute("background");
+      element.removeAttribute("color");
+      if (element.localName === "font") {
+        element.removeAttribute("face");
+        element.removeAttribute("size");
+      }
+    }
+    const walker = doc.createTreeWalker(doc.documentElement, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parentName = node.parentElement?.localName?.toLowerCase();
+      if (parentName === "code" || parentName === "pre" || parentName === "style" || parentName === "script") continue;
+      node.nodeValue = normalizeFrostText(node.nodeValue);
+    }
+    return whitespaceGuard.restore(safeSerialize(doc, whitespaceGuard.content));
+  } catch (error) {
+    console.warn("Frost Clean XHTML fallback:", error.message);
+    return normalizeFrostText(content);
+  }
+}
+
+function cleanFrostCss(content) {
+  let cleaned = String(content || "");
+  cleaned = cleaned.replace(/@font-face\s*\{[\s\S]*?\}/gi, "");
+  cleaned = cleaned.replace(/([\w-]+)\s*:\s*([^;{}]+)(;?)/g, (match, property) => {
+    const key = property.toLowerCase();
+    if (FROST_HOSTILE_CSS_PROPERTIES.has(key) || key === "float" || key.startsWith("column-")) return "";
+    return match;
+  });
+  return cleaned;
+}
+
 // Convert EPUB file - returns converted blob
 async function convertEpubFile(file, progressCallback) {
   const startTime = Date.now();
   const originalSize = file.size;
+  const frostCleanEnabled = !!document.getElementById("frostCleanToggle")?.checked;
 
   // Initialize logging
   clearLog();
@@ -3483,6 +4308,7 @@ async function convertEpubFile(file, progressCallback) {
   for (const [xhtmlPath, content] of Object.entries(xhtmlFiles)) {
     if (operationCancelled) throw new Error("Cancelled by user");
     let t = scrubEpubTextResource(xhtmlPath, content);
+    if (frostCleanEnabled) t = cleanFrostXhtml(t);
     const r = fixSvgCover(t);
     if (r.fixed) {
       t = r.c;
@@ -3647,10 +4473,33 @@ async function convertEpubFile(file, progressCallback) {
 
     // Inject universal image constraint — prevents overflow on e-ink displays
     if (t.includes("</head>")) {
-      t = t.replace("</head>", DEFENSIVE_STYLE + "</head>");
+      t = t.replace("</head>", DEFENSIVE_STYLE + (frostCleanEnabled ? FROST_CLEAN_STYLE : "") + "</head>");
     }
 
     processedXhtmlFiles[xhtmlPath] = t;
+  }
+
+  const collapseResult = collapseReaderEmptySpineItems(processedXhtmlFiles, opfContent, opfPath);
+  opfContent = collapseResult.opfContent;
+  for (const [xhtmlPath, content] of Object.entries(processedXhtmlFiles)) {
+    processedXhtmlFiles[xhtmlPath] = rewriteCollapsedSpineReferences(content, xhtmlPath, collapseResult.redirects);
+  }
+  if (collapseResult.redirects.size > 0) {
+    logFix("EPUB sections", `Collapsed ${collapseResult.redirects.size} empty chapter stubs`);
+  }
+
+  const splitLongSections = !!document.getElementById("splitLongSectionsToggle")?.checked;
+  const sectionSplitResult = splitLongXhtmlSections(processedXhtmlFiles, opfContent, opfPath, splitLongSections);
+  processedXhtmlFiles = sectionSplitResult.files;
+  if (Object.keys(sectionSplitResult.splitSections).length > 0) {
+    const splitPartCount = Object.values(sectionSplitResult.splitSections).reduce(
+      (sum, parts) => sum + parts.length,
+      0,
+    );
+    logFix(
+      "EPUB sections",
+      `${splitPartCount} parts from ${Object.keys(sectionSplitResult.splitSections).length} long sections`,
+    );
   }
 
   // Extract main identifier from OPF using DOMParser with regex fallback
@@ -3662,7 +4511,11 @@ async function convertEpubFile(file, progressCallback) {
     if (fileObj.dir || path === "mimetype") continue;
     const low = path.toLowerCase();
     if (low.endsWith(".ncx") || low.match(/\.(xml|svg)$/)) {
-      extraTextFiles[path] = scrubEpubTextResource(path, await safeReadText(fileObj));
+      extraTextFiles[path] = rewriteCollapsedSpineReferences(
+        scrubEpubTextResource(path, await safeReadText(fileObj)),
+        path,
+        collapseResult.redirects,
+      );
     }
   }
 
@@ -3674,13 +4527,20 @@ async function convertEpubFile(file, progressCallback) {
     }
     const opfDir = opfPath.includes("/") ? opfPath.substring(0, opfPath.lastIndexOf("/")) : "";
     t = fixOPF(t, opfContent, opfDir, splitImages);
+    t = addSplitSectionsToOpf(t, opfPath, sectionSplitResult.splitSections);
     if (t !== opfContent) logFix("OPF", "manifest updated");
     out.file(opfPath, t, DEFLATE_OPTS);
 
     const referenceCharactersInput = document.getElementById("referenceCharactersInput");
     const referenceCharactersPerPage = normalizedReferenceCharactersPerPage(referenceCharactersInput?.value);
     if (referenceCharactersInput) referenceCharactersInput.value = referenceCharactersPerPage;
-    const locationManifest = buildXLocationManifest(t, opfPath, processedXhtmlFiles, referenceCharactersPerPage);
+    const locationManifest = buildXLocationManifest(
+      t,
+      opfPath,
+      processedXhtmlFiles,
+      referenceCharactersPerPage,
+      sectionSplitResult.sourceSpineMap,
+    );
     if (locationManifest) {
       out.file(X_LOCATION_MANIFEST_PATH, JSON.stringify(locationManifest), DEFLATE_OPTS);
       logFix(
@@ -3706,6 +4566,7 @@ async function convertEpubFile(file, progressCallback) {
     let data = await fileObj.async("arraybuffer");
     if (low.endsWith(".css")) {
       let t = scrubEpubTextResource(path, await safeReadText(fileObj));
+      if (frostCleanEnabled) t = cleanFrostCss(t);
       for (const [o, n] of Object.entries(renamed)) {
         t = t.split(o.split("/").pop()).join(n.split("/").pop());
       }
@@ -3906,7 +4767,7 @@ function uploadFileHTTP(file, onProgress, onComplete, onError) {
   });
 }
 
-function uploadFile() {
+async function uploadFile() {
   if (isUploadInProgress) return;
 
   const fileInput = document.getElementById("fileInput");
@@ -3918,8 +4779,17 @@ function uploadFile() {
     return;
   }
 
-  // Prevent modal close during upload
   isUploadInProgress = true;
+  let usedFileNames;
+  try {
+    usedFileNames = await fetchExistingUploadNames();
+  } catch (error) {
+    isUploadInProgress = false;
+    alert(`Failed to check existing files: ${error.message}`);
+    return;
+  }
+
+  // Prevent modal close during upload
   uploadGeneration++;
   const myGeneration = uploadGeneration;
   document.getElementById("uploadModalClose").classList.add("disabled");
@@ -4009,6 +4879,23 @@ function uploadFile() {
     let conversionFailed = false; // Track if conversion actually failed
     let convOriginalSize = 0; // Picked-file size; 0 unless conversion succeeded
     let convNewSize = 0; // Generated blob size; 0 unless conversion succeeded
+
+    if (isEpub && document.getElementById("renameFromMetadataToggle").checked) {
+      const originalName = file.name;
+      progressText.style.color = "";
+      progressText.textContent = `Reading metadata for ${file.name} (${currentIndex + 1}/${files.length})...`;
+      file = await maybeRenameEbookFile(file);
+      if (file.name !== originalName) console.log(`[Upload] Renamed from metadata: ${originalName} -> ${file.name}`);
+    }
+
+    const availableName = reserveAvailableUploadFilename(file.name, usedFileNames);
+    if (availableName !== file.name) {
+      console.log(`[Upload] Renamed to avoid collision: ${file.name} -> ${availableName}`);
+      file = new File([file], availableName, {
+        type: file.type,
+        lastModified: file.lastModified,
+      });
+    }
 
     const methodText = useWebSocket ? " [WS]" : " [HTTP]";
     const stageText = needsConversion ? "Converting & uploading" : "Uploading";
@@ -4457,4 +5344,1191 @@ function confirmMove() {
 
   xhr.send(formData);
 }
+
+// ============================================================================
+// Frost Manga Lab — browser-side EPUB/CBZ/image conversion to guided-panel EPUB.
+// ============================================================================
+function syncMangaDisplay() {
+  const picker = document.getElementById("mangaDevice");
+  if (!picker) return;
+  picker.value = DEVICE_TARGET;
+  picker.options[0].textContent = "Auto (" + (DETECTED_DEVICE || DEFAULT_DEVICE) + ")";
+  const target = document.getElementById("mangaPreviewCanvas");
+  const landscape = document.getElementById("mangaPreviewOrientation").value === "landscape";
+  target.width = landscape ? MAX_HEIGHT : MAX_WIDTH;
+  target.height = landscape ? MAX_WIDTH : MAX_HEIGHT;
+  target.parentElement.style.setProperty("--preview-ratio", target.width + " / " + target.height);
+  target.parentElement.style.setProperty("--preview-width", (320 * target.width / MAX_HEIGHT) + "px");
+  refreshMangaPreview();
+}
+
+const MANGA_IMAGE_PATTERN = /\.(png|jpe?g|gif|webp|bmp)$/i;
+const MANGA_PRESETS = Object.freeze({
+  manga: { gamma: 92, contrast: 24, sharpness: 55, dither: "threshold" },
+  screentone: { gamma: 100, contrast: 14, sharpness: 34, dither: "ordered" },
+  graphic: { gamma: 94, contrast: 18, sharpness: 38, dither: "ordered" },
+  colour: { gamma: 106, contrast: 10, sharpness: 24, dither: "diffusion" },
+});
+const mangaNaturalCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+let mangaPages = [];
+let mangaSelectedIndex = 0;
+let mangaBusy = false;
+let mangaPreviewTimer = 0;
+let mangaPreviewGeneration = 0;
+let mangaPreviewSegmentIndex = 0;
+let mangaPreviewSegmentCount = 1;
+let mangaSourceKind = "images";
+
+function addMangaHere() {
+  if (currentPath === "/" || currentPath === "/Books") {
+    location.assign("/files?path=/Comics&add=manga");
+    return;
+  }
+  openMangaOptimizer();
+}
+
+function openMangaOptimizer() {
+  document.getElementById("mangaDestination").textContent = currentPath;
+  syncMangaDisplay();
+  document.getElementById("mangaOptimizerModal").classList.add("open");
+}
+
+function releaseMangaPages() {
+  for (const page of mangaPages) {
+    if (page.url) URL.revokeObjectURL(page.url);
+  }
+  mangaPages = [];
+}
+
+function closeMangaOptimizer() {
+  if (mangaBusy) return;
+  document.getElementById("mangaOptimizerModal").classList.remove("open");
+}
+
+function cleanMangaTitle(filename) {
+  return String(filename || "Frost Manga")
+    .replace(/\.(epub|cbz|zip)$/i, "")
+    .replace(/[_]+/g, " ")
+    .trim()
+    .slice(0, 120) || "Frost Manga";
+}
+
+function isUsableMangaPath(path) {
+  const normalized = String(path || "").replace(/\\/g, "/");
+  const leaf = normalized.split("/").pop() || "";
+  return MANGA_IMAGE_PATTERN.test(leaf) && !normalized.includes("/__MACOSX/") && !leaf.startsWith("._") && !leaf.startsWith(".");
+}
+
+async function createMangaPage(name, data) {
+  const dims = await getImageDimensions(data, name);
+  if (!dims.width || !dims.height) throw new Error(`Could not decode ${name}`);
+  const blob = new Blob([data], { type: imageMimeType(name) });
+  return { name, data, width: dims.width, height: dims.height, url: URL.createObjectURL(blob) };
+}
+
+function normalizedArchivePath(path) {
+  let decoded = String(path || "");
+  try {
+    decoded = decodeHref(decoded);
+  } catch (error) {
+    /* Keep the undecoded path when an EPUB contains malformed percent escapes. */
+  }
+  return decoded.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+/g, "/").toLowerCase();
+}
+
+function buildArchivePathIndex(zip) {
+  const index = new Map();
+  for (const path of Object.keys(zip.files)) index.set(normalizedArchivePath(path), path);
+  return index;
+}
+
+function findArchiveEntryPath(index, path) {
+  return index.get(normalizedArchivePath(path)) || "";
+}
+
+function parseComicEpubMetadata(opfContent) {
+  try {
+    const doc = new DOMParser().parseFromString(opfContent, "application/xml");
+    if (doc.querySelector("parsererror")) return { title: "", author: "" };
+    const title = getElementsByLocalName(doc, "title")[0]?.textContent?.trim() || "";
+    const creators = getElementsByLocalName(doc, "creator");
+    const author = creators.find((creator) => {
+      const role =
+        creator.getAttribute("role") ||
+        creator.getAttribute("opf:role") ||
+        creator.getAttributeNS("http://www.idpf.org/2007/opf", "role") ||
+        "";
+      return role.toLowerCase() === "aut";
+    }) || creators[0];
+    return { title, author: author?.textContent?.trim() || "" };
+  } catch (error) {
+    return { title: "", author: "" };
+  }
+}
+
+function comicImageReferences(xhtmlContent) {
+  const references = [];
+  const addReference = (value) => {
+    const clean = String(value || "").trim().split("#")[0];
+    if (clean && !/^(data|https?):/i.test(clean)) references.push(clean);
+  };
+  try {
+    let doc = new DOMParser().parseFromString(xhtmlContent, "application/xhtml+xml");
+    if (doc.querySelector("parsererror")) doc = new DOMParser().parseFromString(xhtmlContent, "text/html");
+    for (const element of [
+      ...getElementsByLocalName(doc, "img"),
+      ...getElementsByLocalName(doc, "image"),
+      ...getElementsByLocalName(doc, "object"),
+    ]) {
+      addReference(
+        element.getAttribute("src") ||
+          element.getAttribute("href") ||
+          element.getAttribute("xlink:href") ||
+          element.getAttributeNS("http://www.w3.org/1999/xlink", "href") ||
+          element.getAttribute("data"),
+      );
+    }
+  } catch (error) {
+    /* Regex fallback below still handles ordinary fixed-layout pages. */
+  }
+  for (const match of xhtmlContent.matchAll(/(?:src|href|xlink:href|data)\s*=\s*["']([^"']+)["']/gi)) {
+    addReference(match[1]);
+  }
+  for (const match of xhtmlContent.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/gi)) addReference(match[1]);
+  return references;
+}
+
+async function extractComicEpub(zip) {
+  const opfPath = await findOPFPath(zip);
+  if (!opfPath || !zip.files[opfPath]) throw new Error("This EPUB does not contain a readable package document.");
+  const opfContent = await safeReadText(zip.files[opfPath]);
+  const metadata = parseComicEpubMetadata(opfContent);
+  const spinePaths = parseOpfSpineHrefs(opfContent, opfPath);
+  const pathIndex = buildArchivePathIndex(zip);
+  const orderedPaths = [];
+  const seen = new Set();
+  const addPagePath = (path) => {
+    const actualPath = findArchiveEntryPath(pathIndex, path);
+    if (!actualPath || !isUsableMangaPath(actualPath) || seen.has(actualPath)) return;
+    seen.add(actualPath);
+    orderedPaths.push(actualPath);
+  };
+
+  for (const spinePath of spinePaths) {
+    const actualSpinePath = findArchiveEntryPath(pathIndex, spinePath);
+    if (!actualSpinePath) continue;
+    if (isUsableMangaPath(actualSpinePath)) {
+      addPagePath(actualSpinePath);
+      continue;
+    }
+    const entry = zip.files[actualSpinePath];
+    if (!entry || entry.dir) continue;
+    const content = await safeReadText(entry);
+    for (const reference of comicImageReferences(content)) addPagePath(resolvePath(actualSpinePath, reference));
+  }
+
+  // A few image-only EPUBs have a broken or empty spine. Natural image order is
+  // safer than rejecting the entire book, but is only used when spine extraction
+  // found nothing so cover and decorative assets do not leak into normal books.
+  if (!orderedPaths.length) {
+    orderedPaths.push(
+      ...Object.keys(zip.files)
+        .filter((path) => !zip.files[path].dir && isUsableMangaPath(path))
+        .sort((a, b) => mangaNaturalCollator.compare(a, b)),
+    );
+  }
+  if (!orderedPaths.length) throw new Error("No comic page images were found in this EPUB.");
+  return { orderedPaths, metadata };
+}
+
+async function loadMangaArchive(file) {
+  if (!file) return;
+  if (typeof JSZip === "undefined") return alert("JSZip is not available in this portal build.");
+  setMangaBusy(true, "Opening archive…", 2);
+  try {
+    const zip = await JSZip.loadAsync(file);
+    const isEpub = file.name.toLowerCase().endsWith(".epub");
+    let metadata = { title: "", author: "" };
+    let entries;
+    if (isEpub) {
+      updateMangaProgress("Following EPUB reading order…", 5);
+      const extracted = await extractComicEpub(zip);
+      metadata = extracted.metadata;
+      entries = extracted.orderedPaths.map((path) => [path, zip.files[path]]);
+    } else {
+      entries = Object.entries(zip.files)
+        .filter(([path, entry]) => !entry.dir && isUsableMangaPath(path))
+        .sort(([a], [b]) => mangaNaturalCollator.compare(a, b));
+    }
+    if (!entries.length) throw new Error("No supported images were found in this archive.");
+    releaseMangaPages();
+    const loaded = [];
+    for (let index = 0; index < entries.length; index++) {
+      const [path, entry] = entries[index];
+      updateMangaProgress(`Reading ${path.split("/").pop()}…`, ((index + 1) / entries.length) * 90);
+      loaded.push(await createMangaPage(path, await entry.async("arraybuffer")));
+      await yieldToBrowser();
+    }
+    mangaPages = loaded;
+    mangaSourceKind = isEpub ? "comic EPUB" : "archive";
+    document.getElementById("mangaTitle").value = (metadata.title || cleanMangaTitle(file.name)).slice(0, 120);
+    document.getElementById("mangaAuthor").value = (metadata.author || "").slice(0, 60);
+    initializeMangaWorkspace();
+  } catch (error) {
+    alert(`Could not open comic: ${error.message}`);
+  } finally {
+    setMangaBusy(false);
+  }
+}
+
+async function loadMangaImageFiles(fileList) {
+  const files = Array.from(fileList || [])
+    .filter((file) => isUsableMangaPath(file.webkitRelativePath || file.name))
+    .sort((a, b) => mangaNaturalCollator.compare(a.webkitRelativePath || a.name, b.webkitRelativePath || b.name));
+  if (!files.length) return;
+  setMangaBusy(true, "Reading image folder…", 2);
+  try {
+    releaseMangaPages();
+    const loaded = [];
+    for (let index = 0; index < files.length; index++) {
+      const file = files[index];
+      updateMangaProgress(`Reading ${file.name}…`, ((index + 1) / files.length) * 90);
+      loaded.push(await createMangaPage(file.webkitRelativePath || file.name, await file.arrayBuffer()));
+      await yieldToBrowser();
+    }
+    mangaPages = loaded;
+    mangaSourceKind = "image folder";
+    const folderName = files[0].webkitRelativePath?.split("/")[0] || "Frost Manga";
+    document.getElementById("mangaTitle").value = cleanMangaTitle(folderName);
+    document.getElementById("mangaAuthor").value = "";
+    initializeMangaWorkspace();
+  } catch (error) {
+    alert(`Could not read image folder: ${error.message}`);
+  } finally {
+    setMangaBusy(false);
+  }
+}
+
+function initializeMangaWorkspace() {
+  mangaSelectedIndex = 0;
+  mangaPreviewSegmentIndex = 0;
+  mangaPreviewSegmentCount = 1;
+  document.getElementById("mangaWorkspace").hidden = false;
+  document.getElementById("mangaSourceSummary").textContent = `${mangaPages.length} ${mangaSourceKind} page${mangaPages.length === 1 ? "" : "s"}`;
+  renderMangaPageStrip();
+  applyMangaPreset(document.getElementById("mangaPreset").value || "manga");
+  updateMangaProgress(`Loaded ${mangaPages.length} source page${mangaPages.length === 1 ? "" : "s"}`, 100);
+}
+
+function renderMangaPageStrip() {
+  const strip = document.getElementById("mangaPageStrip");
+  strip.innerHTML = "";
+  mangaPages.forEach((page, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `manga-page-thumb${index === mangaSelectedIndex ? " active" : ""}`;
+    const spread = page.width / page.height >= 1.25;
+    button.innerHTML = `<img src="${page.url}" alt=""><span>${escapeHtml(page.name.split("/").pop())}</span>${spread ? "<em>SPREAD</em>" : ""}`;
+    button.onclick = () => {
+      mangaSelectedIndex = index;
+      mangaPreviewSegmentIndex = 0;
+      renderMangaPageStrip();
+      refreshMangaPreview();
+    };
+    strip.appendChild(button);
+  });
+}
+
+function applyMangaPreset(name) {
+  const preset = MANGA_PRESETS[name] || MANGA_PRESETS.manga;
+  document.getElementById("mangaPreset").value = name in MANGA_PRESETS ? name : "manga";
+  document.getElementById("mangaGamma").value = preset.gamma;
+  document.getElementById("mangaContrast").value = preset.contrast;
+  document.getElementById("mangaSharpness").value = preset.sharpness;
+  document.getElementById("mangaDither").value = preset.dither;
+  updateMangaToneControls();
+}
+
+function updateMangaToneControls() {
+  const gamma = parseInt(document.getElementById("mangaGamma").value, 10);
+  const contrast = parseInt(document.getElementById("mangaContrast").value, 10);
+  const sharpness = parseInt(document.getElementById("mangaSharpness").value, 10);
+  const overlap = parseInt(document.getElementById("mangaOverlap").value, 10);
+  document.getElementById("mangaGammaValue").textContent = (gamma / 100).toFixed(2);
+  document.getElementById("mangaContrastValue").textContent = `${contrast}%`;
+  document.getElementById("mangaSharpnessValue").textContent = `${sharpness}%`;
+  document.getElementById("mangaOverlapValue").textContent = `${overlap}%`;
+  refreshMangaPreview();
+}
+
+function currentMangaOptions() {
+  return {
+    maxEdge: MAX_HEIGHT,
+    rtl: document.getElementById("mangaDirection").value === "rtl",
+    preset: document.getElementById("mangaPreset").value,
+    dither: document.getElementById("mangaDither").value,
+    guidedPanels: document.getElementById("mangaGuidedPanels").checked,
+    keepOverview: document.getElementById("mangaKeepOverview").checked,
+    autoSpread: document.getElementById("mangaAutoSpread").checked,
+    autoCrop: document.getElementById("mangaAutoCrop").checked,
+    upscale: document.getElementById("mangaUpscale").checked,
+    gamma: parseInt(document.getElementById("mangaGamma").value, 10) / 100,
+    contrast: parseInt(document.getElementById("mangaContrast").value, 10) / 100,
+    sharpness: parseInt(document.getElementById("mangaSharpness").value, 10) / 100,
+    overlap: parseInt(document.getElementById("mangaOverlap").value, 10) / 100,
+  };
+}
+
+function refreshMangaPreview() {
+  clearTimeout(mangaPreviewTimer);
+  const generation = ++mangaPreviewGeneration;
+  mangaPreviewTimer = setTimeout(() => renderMangaPreview(generation), 140);
+}
+
+function resetMangaPanelPreview() {
+  mangaPreviewSegmentIndex = 0;
+  refreshMangaPreview();
+}
+
+function stepMangaPreviewPanel(delta) {
+  if (mangaPreviewSegmentCount < 2) return;
+  mangaPreviewSegmentIndex =
+    (mangaPreviewSegmentIndex + delta + mangaPreviewSegmentCount) % mangaPreviewSegmentCount;
+  refreshMangaPreview();
+}
+
+function loadMangaImage(page) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error(`Could not decode ${page.name}`));
+    image.src = page.url;
+  });
+}
+
+async function detectMangaCrop(image) {
+  const maxSample = 520;
+  const scale = Math.min(1, maxSample / Math.max(image.width, image.height));
+  const width = Math.max(1, Math.round(image.width * scale));
+  const height = Math.max(1, Math.round(image.height * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(image, 0, 0, width, height);
+  const pixels = ctx.getImageData(0, 0, width, height).data;
+  const grayAt = (x, y) => {
+    const i = (y * width + x) * 4;
+    return pixels[i] * 0.299 + pixels[i + 1] * 0.587 + pixels[i + 2] * 0.114;
+  };
+  const cornerValues = [grayAt(0, 0), grayAt(width - 1, 0), grayAt(0, height - 1), grayAt(width - 1, height - 1)];
+  const background = cornerValues.reduce((sum, value) => sum + value, 0) / cornerValues.length;
+  // Only trim a consistent, near-white paper border. Artwork touching a corner,
+  // dark page backgrounds, and full-bleed pages are intentionally left intact.
+  if (background < 226 || Math.max(...cornerValues) - Math.min(...cornerValues) > 24) {
+    return { x: 0, y: 0, width: image.width, height: image.height };
+  }
+  const differs = (x, y) => Math.abs(grayAt(x, y) - background) > 18;
+  const rowThreshold = Math.max(2, Math.floor(width * 0.004));
+  const colThreshold = Math.max(2, Math.floor(height * 0.004));
+  let top = 0, bottom = height - 1, left = 0, right = width - 1;
+  while (top < height - 1) {
+    let count = 0;
+    for (let x = 0; x < width && count < rowThreshold; x++) if (differs(x, top)) count++;
+    if (count >= rowThreshold) break;
+    top++;
+  }
+  while (bottom > top) {
+    let count = 0;
+    for (let x = 0; x < width && count < rowThreshold; x++) if (differs(x, bottom)) count++;
+    if (count >= rowThreshold) break;
+    bottom--;
+  }
+  while (left < width - 1) {
+    let count = 0;
+    for (let y = top; y <= bottom && count < colThreshold; y++) if (differs(left, y)) count++;
+    if (count >= colThreshold) break;
+    left++;
+  }
+  while (right > left) {
+    let count = 0;
+    for (let y = top; y <= bottom && count < colThreshold; y++) if (differs(right, y)) count++;
+    if (count >= colThreshold) break;
+    right--;
+  }
+  const pad = Math.max(3, Math.round(Math.min(width, height) * 0.014));
+  left = Math.max(0, left - pad); top = Math.max(0, top - pad);
+  right = Math.min(width - 1, right + pad); bottom = Math.min(height - 1, bottom + pad);
+  const removedX = 1 - (right - left + 1) / width;
+  const removedY = 1 - (bottom - top + 1) / height;
+  if (removedX > 0.2 || removedY > 0.2 || right - left < width * 0.72 || bottom - top < height * 0.72) {
+    return { x: 0, y: 0, width: image.width, height: image.height };
+  }
+  const sourceX = Math.max(0, Math.min(image.width - 1, Math.round(left / scale)));
+  const sourceY = Math.max(0, Math.min(image.height - 1, Math.round(top / scale)));
+  return {
+    x: sourceX,
+    y: sourceY,
+    width: Math.min(image.width - sourceX, Math.round((right - left + 1) / scale)),
+    height: Math.min(image.height - sourceY, Math.round((bottom - top + 1) / scale)),
+  };
+}
+
+function mangaSpreadSegmentsForCrop(crop, options) {
+  if (!options.autoSpread || crop.width / crop.height < 1.25) return [{ ...crop, kind: "page" }];
+  const half = crop.width / 2;
+  const overlap = half * options.overlap;
+  const left = { x: crop.x, y: crop.y, width: Math.ceil(half + overlap), height: crop.height, kind: "spread" };
+  const right = {
+    x: Math.max(crop.x, Math.floor(crop.x + half - overlap)),
+    y: crop.y,
+    width: Math.ceil(half + overlap),
+    height: crop.height,
+    kind: "spread",
+  };
+  return options.rtl ? [right, left] : [left, right];
+}
+
+function findMangaPanelGutter(mask, sampleWidth, region, axis) {
+  const horizontal = axis === "horizontal";
+  const axisStart = horizontal ? region.y : region.x;
+  const axisLength = horizontal ? region.height : region.width;
+  const crossStart = horizontal ? region.x : region.y;
+  const crossLength = horizontal ? region.width : region.height;
+  const edgeMargin = Math.max(5, Math.round(axisLength * 0.11));
+  const minimumChild = Math.max(24, Math.round(axisLength * 0.17));
+  const minimumBand = Math.max(2, Math.round(axisLength * 0.006));
+  const first = axisStart + edgeMargin;
+  const last = axisStart + axisLength - edgeMargin - 1;
+  let best = null;
+  let runStart = -1;
+  let runInk = 0;
+
+  const inkFractionAt = (position) => {
+    if (position < axisStart || position >= axisStart + axisLength) return 0;
+    let ink = 0;
+    for (let cross = crossStart; cross < crossStart + crossLength; cross++) {
+      const x = horizontal ? cross : position;
+      const y = horizontal ? position : cross;
+      if (mask[y * sampleWidth + x]) ink++;
+    }
+    return ink / crossLength;
+  };
+
+  const finishRun = (runEnd) => {
+    if (runStart < 0) return;
+    const thickness = runEnd - runStart + 1;
+    const before = runStart - axisStart;
+    const after = axisStart + axisLength - runEnd - 1;
+    const boundarySupport = Math.min(inkFractionAt(runStart - 1), inkFractionAt(runEnd + 1));
+    if (thickness >= minimumBand && before >= minimumChild && after >= minimumChild && boundarySupport >= 0.035) {
+      const blankness = 1 - runInk / (thickness * crossLength);
+      const score = (thickness / axisLength) * blankness;
+      if (!best || score > best.score) best = { start: runStart, end: runEnd, score };
+    }
+    runStart = -1;
+    runInk = 0;
+  };
+
+  for (let position = first; position <= last; position++) {
+    let ink = 0;
+    for (let cross = crossStart; cross < crossStart + crossLength; cross++) {
+      const x = horizontal ? cross : position;
+      const y = horizontal ? position : cross;
+      if (mask[y * sampleWidth + x]) ink++;
+    }
+    // A gutter may cross one-pixel panel borders, but not artwork or lettering.
+    if (ink / crossLength <= 0.012) {
+      if (runStart < 0) runStart = position;
+      runInk += ink;
+    } else {
+      finishRun(position - 1);
+    }
+  }
+  finishRun(last);
+  return best;
+}
+
+async function detectMangaPanels(image, crop, options) {
+  if (!options.guidedPanels) return [];
+  const maxSample = 640;
+  const scale = Math.min(1, maxSample / Math.max(crop.width, crop.height));
+  const width = Math.max(1, Math.round(crop.width * scale));
+  const height = Math.max(1, Math.round(crop.height * scale));
+  if (width < 90 || height < 120) return [];
+
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(image, crop.x, crop.y, crop.width, crop.height, 0, 0, width, height);
+  const pixels = ctx.getImageData(0, 0, width, height).data;
+  const mask = new Uint8Array(width * height);
+  for (let pixel = 0; pixel < mask.length; pixel++) {
+    const offset = pixel * 4;
+    const gray = pixels[offset] * 0.299 + pixels[offset + 1] * 0.587 + pixels[offset + 2] * 0.114;
+    mask[pixel] = gray < 238 ? 1 : 0;
+  }
+
+  const splitRegion = (region, depth) => {
+    if (depth >= 5 || region.width < width * 0.22 || region.height < height * 0.14) return [region];
+    const horizontal = findMangaPanelGutter(mask, width, region, "horizontal");
+    const vertical = findMangaPanelGutter(mask, width, region, "vertical");
+    // Prefer a row split when both gutters are similarly convincing. It gives
+    // natural top-to-bottom, then RTL/LTR ordering for regular comic grids.
+    const useHorizontal = horizontal && (!vertical || horizontal.score >= vertical.score * 0.82);
+    const gutter = useHorizontal ? horizontal : vertical;
+    if (!gutter) return [region];
+
+    let first;
+    let second;
+    if (useHorizontal) {
+      first = { x: region.x, y: region.y, width: region.width, height: gutter.start - region.y };
+      second = {
+        x: region.x,
+        y: gutter.end + 1,
+        width: region.width,
+        height: region.y + region.height - gutter.end - 1,
+      };
+      return [...splitRegion(first, depth + 1), ...splitRegion(second, depth + 1)];
+    }
+    const left = { x: region.x, y: region.y, width: gutter.start - region.x, height: region.height };
+    const right = {
+      x: gutter.end + 1,
+      y: region.y,
+      width: region.x + region.width - gutter.end - 1,
+      height: region.height,
+    };
+    first = options.rtl ? right : left;
+    second = options.rtl ? left : right;
+    return [...splitRegion(first, depth + 1), ...splitRegion(second, depth + 1)];
+  };
+
+  const regions = splitRegion({ x: 0, y: 0, width, height }, 0);
+  if (regions.length < 2 || regions.length > 16) return [];
+  const coveredArea = regions.reduce((sum, region) => sum + region.width * region.height, 0);
+  if (coveredArea < width * height * 0.58) return [];
+
+  const scaleX = crop.width / width;
+  const scaleY = crop.height / height;
+  // Preserve panel borders, edge lettering, and speech balloons that slightly
+  // cross a gutter. A little overlap is preferable to losing context.
+  const padding = Math.max(4, Math.round(Math.min(crop.width, crop.height) * 0.018));
+  return regions.map((region, index) => {
+    const left = Math.max(crop.x, Math.floor(crop.x + region.x * scaleX) - padding);
+    const top = Math.max(crop.y, Math.floor(crop.y + region.y * scaleY) - padding);
+    const right = Math.min(crop.x + crop.width, Math.ceil(crop.x + (region.x + region.width) * scaleX) + padding);
+    const bottom = Math.min(crop.y + crop.height, Math.ceil(crop.y + (region.y + region.height) * scaleY) + padding);
+    return { x: left, y: top, width: right - left, height: bottom - top, kind: "panel", panelNumber: index + 1 };
+  });
+}
+
+function applyMangaTone(imageData, options) {
+  const data = imageData.data;
+  const histogram = new Uint32Array(256);
+  for (let i = 0; i < data.length; i += 4) {
+    const alpha = data[i + 3] / 255;
+    const r = data[i] * alpha + 255 * (1 - alpha);
+    const g = data[i + 1] * alpha + 255 * (1 - alpha);
+    const b = data[i + 2] * alpha + 255 * (1 - alpha);
+    const gray = Math.round(r * 0.299 + g * 0.587 + b * 0.114);
+    data[i] = data[i + 1] = data[i + 2] = gray;
+    data[i + 3] = 255;
+    histogram[gray]++;
+  }
+  const total = imageData.width * imageData.height;
+  let black = percentileFromHistogram(histogram, total, 0.006);
+  let white = percentileFromHistogram(histogram, total, 0.994);
+  if (white - black < 52) { black = 0; white = 255; }
+  const range = Math.max(1, white - black);
+  const contrast = 1 + options.contrast;
+  for (let i = 0; i < data.length; i += 4) {
+    let value = Math.max(0, Math.min(1, (data[i] - black) / range));
+    value = Math.max(0, Math.min(1, (value - 0.5) * contrast + 0.5));
+    value = Math.pow(value, 1 / options.gamma);
+    data[i] = data[i + 1] = data[i + 2] = Math.round(value * 255);
+  }
+  sharpenGrayscaleImageData(data, imageData.width, imageData.height, options.sharpness);
+}
+
+function quantizeMangaImage(imageData, dither) {
+  const { data, width, height } = imageData;
+  const bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+  let diffusion = null;
+  if (dither === "diffusion") {
+    diffusion = new Float32Array(width * height);
+    for (let i = 0; i < diffusion.length; i++) diffusion[i] = data[i * 4];
+  }
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const pixel = y * width + x;
+      let gray = diffusion ? diffusion[pixel] : data[pixel * 4];
+      if (dither === "ordered") gray += (bayer[(y & 3) * 4 + (x & 3)] / 15 - 0.5) * 58;
+      gray = Math.max(0, Math.min(255, gray));
+      const level = Math.max(0, Math.min(3, Math.round(gray / 85)));
+      const outputGray = level * 85;
+      data[pixel * 4] = data[pixel * 4 + 1] = data[pixel * 4 + 2] = outputGray;
+      if (diffusion) {
+        const error = gray - outputGray;
+        if (x + 1 < width) diffusion[pixel + 1] += error * 7 / 16;
+        if (y + 1 < height) {
+          if (x > 0) diffusion[pixel + width - 1] += error * 3 / 16;
+          diffusion[pixel + width] += error * 5 / 16;
+          if (x + 1 < width) diffusion[pixel + width + 1] += error / 16;
+        }
+      }
+    }
+  }
+}
+
+function mangaInkBounds(imageData) {
+  const { data, width, height } = imageData;
+  let left = width;
+  let top = height;
+  let right = -1;
+  let bottom = -1;
+  let inkPixels = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const offset = (y * width + x) * 4;
+      const gray = data[offset] * 0.299 + data[offset + 1] * 0.587 + data[offset + 2] * 0.114;
+      if (data[offset + 3] < 24 || gray >= 242) continue;
+      inkPixels++;
+      if (x < left) left = x;
+      if (x > right) right = x;
+      if (y < top) top = y;
+      if (y > bottom) bottom = y;
+    }
+  }
+  if (inkPixels < Math.max(32, width * height * 0.0008)) return null;
+  return { left, top, right, bottom };
+}
+
+function renderMangaSegment(image, segment, options) {
+  const sourceWidth = image.naturalWidth || image.width;
+  const sourceHeight = image.naturalHeight || image.height;
+  const sourceX = Math.max(0, Math.min(sourceWidth - 1, Math.floor(segment.x)));
+  const sourceY = Math.max(0, Math.min(sourceHeight - 1, Math.floor(segment.y)));
+  const sourceCropWidth = Math.max(1, Math.min(sourceWidth - sourceX, Math.ceil(segment.width)));
+  const sourceCropHeight = Math.max(1, Math.min(sourceHeight - sourceY, Math.ceil(segment.height)));
+  let scale = Math.min(options.maxEdge / sourceCropWidth, options.maxEdge / sourceCropHeight);
+  if (!options.upscale) scale = Math.min(1, scale);
+  let canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(sourceCropWidth * scale));
+  canvas.height = Math.max(1, Math.round(sourceCropHeight * scale));
+  let ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(image, sourceX, sourceY, sourceCropWidth, sourceCropHeight, 0, 0, canvas.width, canvas.height);
+  let imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  if (segment.kind === "panel" || options.autoCrop) {
+    const bounds = mangaInkBounds(imageData);
+    if (bounds) {
+      const padding = Math.max(2, Math.round(Math.min(canvas.width, canvas.height) * 0.012));
+      const left = Math.max(0, bounds.left - padding);
+      const top = Math.max(0, bounds.top - padding);
+      const right = Math.min(canvas.width - 1, bounds.right + padding);
+      const bottom = Math.min(canvas.height - 1, bounds.bottom + padding);
+      const trimmedWidth = right - left + 1;
+      const trimmedHeight = bottom - top + 1;
+      if (trimmedWidth < canvas.width || trimmedHeight < canvas.height) {
+        const trimmed = document.createElement("canvas");
+        trimmed.width = trimmedWidth;
+        trimmed.height = trimmedHeight;
+        const trimmedContext = trimmed.getContext("2d", { willReadFrequently: true });
+        trimmedContext.fillStyle = "#fff";
+        trimmedContext.fillRect(0, 0, trimmed.width, trimmed.height);
+        trimmedContext.drawImage(canvas, left, top, trimmedWidth, trimmedHeight, 0, 0, trimmedWidth, trimmedHeight);
+        canvas = trimmed;
+        ctx = trimmedContext;
+        imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      }
+    }
+  }
+  applyMangaTone(imageData, options);
+  quantizeMangaImage(imageData, options.dither);
+  ctx.putImageData(imageData, 0, 0);
+  return { canvas };
+}
+
+async function renderMangaSourcePage(page, options) {
+  const image = await loadMangaImage(page);
+  const crop = options.autoCrop ? await detectMangaCrop(image) : { x: 0, y: 0, width: image.width, height: image.height };
+  const panels = await detectMangaPanels(image, crop, options);
+  let segments;
+  if (panels.length > 1) {
+    segments = options.keepOverview ? [{ ...crop, kind: "overview" }, ...panels] : panels;
+  } else {
+    segments = mangaSpreadSegmentsForCrop(crop, options);
+  }
+  return { image, crop, segments, panelCount: panels.length };
+}
+
+async function renderMangaPreview(generation) {
+  if (!mangaPages.length || mangaBusy) return;
+  try {
+    const page = mangaPages[Math.min(mangaSelectedIndex, mangaPages.length - 1)];
+    const options = currentMangaOptions();
+    const source = await renderMangaSourcePage(page, options);
+    if (generation !== mangaPreviewGeneration) return;
+    mangaPreviewSegmentCount = source.segments.length;
+    mangaPreviewSegmentIndex = Math.max(0, Math.min(mangaPreviewSegmentIndex, mangaPreviewSegmentCount - 1));
+    const segment = source.segments[mangaPreviewSegmentIndex];
+    const rendered = renderMangaSegment(source.image, segment, options);
+    if (generation !== mangaPreviewGeneration) return;
+    const target = document.getElementById("mangaPreviewCanvas");
+
+    const targetContext = target.getContext("2d");
+    targetContext.fillStyle = "#fff";
+    targetContext.fillRect(0, 0, target.width, target.height);
+    const previewScale = Math.min(target.width / rendered.canvas.width, target.height / rendered.canvas.height);
+    const previewWidth = Math.max(1, Math.round(rendered.canvas.width * previewScale));
+    const previewHeight = Math.max(1, Math.round(rendered.canvas.height * previewScale));
+    targetContext.imageSmoothingEnabled = true;
+    targetContext.imageSmoothingQuality = "high";
+    targetContext.drawImage(
+      rendered.canvas,
+      Math.floor((target.width - previewWidth) / 2),
+      Math.floor((target.height - previewHeight) / 2),
+      previewWidth,
+      previewHeight,
+    );
+    let segmentLabel = "whole page";
+    if (segment.kind === "overview") segmentLabel = "page overview";
+    else if (segment.kind === "panel") segmentLabel = `panel ${segment.panelNumber} of ${source.panelCount}`;
+    else if (segment.kind === "spread") segmentLabel = `spread part ${mangaPreviewSegmentIndex + 1} of ${source.segments.length}`;
+    document.getElementById("mangaPreviewCaption").textContent = `${page.name.split("/").pop()} · ${segmentLabel}`;
+    document.getElementById("mangaPreviewNote").textContent =
+      source.panelCount > 1
+        ? `${source.panelCount} safe panels detected · exported as tight EPUB pages.`
+        : options.guidedPanels
+          ? "No safe panel gutters detected; this page stays intact."
+          : "Preview uses the same four shades written into the EPUB.";
+    const stepper = document.getElementById("mangaPanelStepper");
+    stepper.hidden = mangaPreviewSegmentCount < 2;
+    document.getElementById("mangaPanelCounter").textContent = `${mangaPreviewSegmentIndex + 1} of ${mangaPreviewSegmentCount}`;
+  } catch (error) {
+    console.error("Manga preview failed:", error);
+    document.getElementById("mangaPanelStepper").hidden = true;
+    document.getElementById("mangaPreviewNote").textContent = `Preview failed: ${error.message}`;
+  }
+}
+
+function mangaCanvasToPng(canvas) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("Could not encode a panel image.")), "image/png");
+  });
+}
+
+function mangaBookIdentifier() {
+  if (crypto.randomUUID) return `urn:uuid:${crypto.randomUUID()}`;
+  const words = new Uint32Array(4);
+  crypto.getRandomValues(words);
+  return `urn:frostink:${Array.from(words, (word) => word.toString(16).padStart(8, "0")).join("")}`;
+}
+
+async function createMangaEpubBlob(pages, chapters, title, author, rtl) {
+  if (!pages.length) throw new Error("No guided panel pages were produced.");
+  const zip = new JSZip();
+  const identifier = mangaBookIdentifier();
+  const modified = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const escapedTitle = xmlEscape(title);
+  const escapedAuthor = xmlEscape(author || "Unknown");
+  const pad = (index) => String(index + 1).padStart(5, "0");
+  const panelsPerSection = 8;
+  const zipTextOptions = { compression: "DEFLATE", compressionOptions: { level: 8 }, createFolders: false };
+
+  zip.file("mimetype", "application/epub+zip", { compression: "STORE", createFolders: false });
+  zip.file(
+    "META-INF/container.xml",
+    `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>`,
+    zipTextOptions,
+  );
+  zip.file(
+    "OEBPS/styles.css",
+    `html, body { margin: 0; padding: 0; }
+body { text-align: center; }
+.panel-page { margin: 0; padding: 0; }
+img.panel { display: block; width: 100%; height: auto; margin: 0 auto; }`,
+    zipTextOptions,
+  );
+
+  const manifest = [
+    '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
+    '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
+    '<item id="css" href="styles.css" media-type="text/css"/>',
+  ];
+  const spine = [];
+  for (let index = 0; index < pages.length; ++index) {
+    const number = pad(index);
+    const imageHref = `images/panel-${number}.png`;
+    const imageId = `image-${number}`;
+    manifest.push(
+      `<item id="${imageId}" href="${imageHref}" media-type="image/png"${index === 0 ? ' properties="cover-image"' : ""}/>`
+    );
+    const imageBytes = new Uint8Array(await pages[index].blob.arrayBuffer());
+    zip.file(`OEBPS/${imageHref}`, imageBytes, { compression: "STORE", createFolders: false });
+  }
+
+  const sectionCount = Math.ceil(pages.length / panelsPerSection);
+  for (let sectionIndex = 0; sectionIndex < sectionCount; ++sectionIndex) {
+    const sectionNumber = pad(sectionIndex);
+    const sectionHref = `pages/section-${sectionNumber}.xhtml`;
+    const sectionId = `section-${sectionNumber}`;
+    const firstPage = sectionIndex * panelsPerSection;
+    const lastPage = Math.min(pages.length, firstPage + panelsPerSection);
+    const panelMarkup = [];
+    for (let pageIndex = firstPage; pageIndex < lastPage; ++pageIndex) {
+      const number = pad(pageIndex);
+      const forceNewPage = pageIndex > firstPage ? ' style="page-break-before: always"' : "";
+      panelMarkup.push(
+        `<div id="panel-${number}" class="panel-page"${forceNewPage}><img class="panel" src="../images/panel-${number}.png" alt=""/></div>`
+      );
+    }
+    manifest.push(`<item id="${sectionId}" href="${sectionHref}" media-type="application/xhtml+xml"/>`);
+    spine.push(`<itemref idref="${sectionId}"/>`);
+    zip.file(
+      `OEBPS/${sectionHref}`,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en">
+<head><title>${xmlEscape(pages[firstPage].label)}</title><link rel="stylesheet" type="text/css" href="../styles.css"/></head>
+<body>${panelMarkup.join("")}</body>
+</html>`,
+      zipTextOptions,
+    );
+  }
+
+  const navItems = chapters.map((chapter) => {
+    const sectionNumber = pad(Math.floor(chapter.pageIndex / panelsPerSection));
+    const panelNumber = pad(chapter.pageIndex);
+    return `<li><a href="pages/section-${sectionNumber}.xhtml#panel-${panelNumber}">${xmlEscape(chapter.label)}</a></li>`;
+  });
+  zip.file(
+    "OEBPS/nav.xhtml",
+    `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en">
+<head><title>${escapedTitle}</title></head>
+<body><nav epub:type="toc" id="toc"><h1>${escapedTitle}</h1><ol>${navItems.join("")}</ol></nav></body>
+</html>`,
+    zipTextOptions,
+  );
+
+  const ncxItems = chapters.map((chapter, index) => {
+    const sectionNumber = pad(Math.floor(chapter.pageIndex / panelsPerSection));
+    const panelNumber = pad(chapter.pageIndex);
+    return `<navPoint id="nav-${index + 1}" playOrder="${index + 1}"><navLabel><text>${xmlEscape(chapter.label)}</text></navLabel><content src="pages/section-${sectionNumber}.xhtml#panel-${panelNumber}"/></navPoint>`;
+  });
+  zip.file(
+    "OEBPS/toc.ncx",
+    `<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+<head><meta name="dtb:uid" content="${identifier}"/><meta name="dtb:depth" content="1"/></head>
+<docTitle><text>${escapedTitle}</text></docTitle><navMap>${ncxItems.join("")}</navMap>
+</ncx>`,
+    zipTextOptions,
+  );
+
+  zip.file(
+    "OEBPS/content.opf",
+    `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id" prefix="rendition: http://www.idpf.org/vocab/rendition/#">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:identifier id="book-id">${identifier}</dc:identifier><dc:title>${escapedTitle}</dc:title>
+  <dc:creator>${escapedAuthor}</dc:creator><dc:language>en</dc:language>
+  <meta property="dcterms:modified">${modified}</meta>
+  <meta name="cover" content="image-00001"/><meta property="rendition:layout">reflowable</meta>
+</metadata>
+<manifest>${manifest.join("")}</manifest>
+<spine toc="ncx" page-progression-direction="${rtl ? "rtl" : "ltr"}">${spine.join("")}</spine>
+</package>`,
+    zipTextOptions,
+  );
+
+  return zip.generateAsync({ type: "blob", mimeType: "application/epub+zip", compression: "DEFLATE" });
+}
+
+function safeMangaEpubFilename(title) {
+  const clean = String(title || "Frost Manga").replace(/[\\/:*?"<>|]+/g, "-").replace(/\s+/g, " ").trim();
+  return `${clean || "Frost Manga"} - Guided.epub`;
+}
+
+function yieldToBrowser() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function updateMangaProgress(text, percent) {
+  document.getElementById("mangaProgress").hidden = false;
+  document.getElementById("mangaProgressText").textContent = text;
+  document.getElementById("mangaProgressPercent").textContent = `${Math.round(percent)}%`;
+  document.getElementById("mangaProgressFill").style.width = `${Math.max(0, Math.min(100, percent))}%`;
+}
+
+function setMangaBusy(busy, text = "Preparing…", percent = 0) {
+  mangaBusy = busy;
+  document.querySelector(".manga-optimizer-mode").setAttribute("aria-busy", String(busy));
+  for (const id of ["mangaArchiveInput", "mangaFolderInput"]) {
+    document.getElementById(id).disabled = busy;
+  }
+  document.getElementById("mangaOptimizerClose").classList.toggle("disabled", busy);
+  document.getElementById("mangaDownloadBtn")?.toggleAttribute("disabled", busy);
+  document.getElementById("mangaUploadBtn")?.toggleAttribute("disabled", busy);
+  if (busy) updateMangaProgress(text, percent);
+  else if (!mangaPages.length) document.getElementById("mangaProgress").hidden = true;
+  else refreshMangaPreview();
+}
+
+async function buildMangaBook(action) {
+  if (mangaBusy || !mangaPages.length) return;
+  const options = currentMangaOptions();
+  const title = document.getElementById("mangaTitle").value.trim() || "Frost Manga";
+  const author = document.getElementById("mangaAuthor").value.trim();
+  const epubPages = [];
+  const chapters = [];
+  setMangaBusy(true, "Starting Frost Manga conversion…", 1);
+  try {
+    for (let sourceIndex = 0; sourceIndex < mangaPages.length; sourceIndex++) {
+      const sourcePage = mangaPages[sourceIndex];
+      const source = await renderMangaSourcePage(sourcePage, options);
+      chapters.push({ label: sourcePage.name.split("/").pop(), pageIndex: epubPages.length });
+      for (let part = 0; part < source.segments.length; part++) {
+        const progress = ((sourceIndex + part / source.segments.length) / mangaPages.length) * 82;
+        updateMangaProgress(`Optimizing ${sourcePage.name.split("/").pop()}${source.segments.length > 1 ? ` — part ${part + 1}` : ""}…`, progress);
+        const rendered = renderMangaSegment(source.image, source.segments[part], options);
+        epubPages.push({
+          blob: await mangaCanvasToPng(rendered.canvas),
+          label: `${sourcePage.name.split("/").pop()}${source.segments.length > 1 ? ` — panel ${part + 1}` : ""}`,
+        });
+        await yieldToBrowser();
+      }
+    }
+    updateMangaProgress("Packaging guided-panel EPUB…", 86);
+    const blob = await createMangaEpubBlob(epubPages, chapters, title, author, options.rtl);
+    const filename = safeMangaEpubFilename(title);
+    if (action === "download") {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url; link.download = filename;
+      document.body.appendChild(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      updateMangaProgress(`Built ${epubPages.length} guided EPUB pages · ${formatFileSize(blob.size)}`, 100);
+      showNotification(`${filename} is ready`, "success");
+    } else {
+      const uploadName = reserveAvailableUploadFilename(filename, await fetchExistingUploadNames());
+      const file = new File([blob], uploadName, { type: "application/epub+zip" });
+      updateMangaProgress(`Uploading ${uploadName}…`, 88);
+      try {
+        await uploadFileWebSocket(file, (loaded, total) => updateMangaProgress(`Uploading ${uploadName}…`, 88 + loaded / total * 12));
+      } catch (websocketError) {
+        console.warn("Manga WebSocket upload failed, using HTTP:", websocketError);
+        await uploadFileHTTP(file, (loaded, total) => updateMangaProgress(`Uploading ${uploadName}…`, 88 + loaded / total * 12));
+      }
+      updateMangaProgress(`Uploaded ${epubPages.length} guided EPUB pages to ${currentPath}`, 100);
+      showNotification(`${uploadName} uploaded to ${currentPath}`, "success");
+      setTimeout(() => window.location.reload(), 900);
+    }
+  } catch (error) {
+    console.error("Frost Manga build failed:", error);
+    alert(`Frost Manga build failed: ${error.message}`);
+  } finally {
+    setMangaBusy(false);
+  }
+}
+const archiveZone = document.getElementById("mangaArchiveInput").closest("label");
+archiveZone.addEventListener("dragover", event => event.preventDefault());
+archiveZone.addEventListener("drop", event => {
+  event.preventDefault();
+  if (mangaBusy) return;
+  const files = event.dataTransfer.files;
+  if (files.length !== 1) return showNotification("Drop one comic archive at a time", "error");
+  loadMangaArchive(files[0]);
+});
 hydrate();
+
+// Read only the ZIP index, package metadata and selected image. Never fetch a whole volume for a preview.
+async function readShelfCover(path, size, setDetails) {
+  async function slice(offset, length) {
+    if (offset < 0 || length < 1 || length > 4194304 || offset + length > size) throw Error("Invalid slice");
+    const res = await fetch(downloadUrl(path) + "&offset=" + offset + "&length=" + length);
+    if (!res.ok || Number(res.headers.get("content-length")) !== length) {
+      await res.body?.cancel();
+      throw Error("Slice unavailable");
+    }
+    return new DataView(await res.arrayBuffer());
+  }
+  const decoder = new TextDecoder();
+  let end = await slice(size - 22, 22);
+  if (end.getUint32(0, true) !== 0x06054b50) {
+    // ZIP comments can move the directory footer up to 65535 bytes back.
+    const length = Math.min(size, 65535 + 22);
+    const tail = await slice(size - length, length);
+    let pos = length - 22;
+    while (pos >= 0 && (tail.getUint32(pos, true) !== 0x06054b50 ||
+        pos + 22 + tail.getUint16(pos + 20, true) !== length)) pos--;
+    if (pos < 0) throw Error("Unsupported ZIP footer");
+    end = new DataView(tail.buffer, pos, 22);
+  }
+  const index = await slice(end.getUint32(16, true), end.getUint32(12, true));
+  const entries = new Map();
+  for (let i = 0; i < index.byteLength;) {
+    if (index.getUint32(i, true) !== 0x02014b50) throw Error("Invalid ZIP index");
+    const n = index.getUint16(i + 28, true);
+    const name = decoder.decode(new Uint8Array(index.buffer, i + 46, n));
+    entries.set(name, i);
+    i += 46 + n + index.getUint16(i + 30, true) + index.getUint16(i + 32, true);
+  }
+  async function extract(name, limit) {
+    const i = entries.get(name);
+    if (i === undefined) throw Error("Missing ZIP entry");
+    const offset = index.getUint32(i + 42, true);
+    const length = index.getUint32(i + 20, true);
+    const expected = index.getUint32(i + 24, true);
+    const method = index.getUint16(i + 10, true);
+    if (expected > limit || length > limit || ![0,8].includes(method)) throw Error("Unsupported entry");
+    const header = await slice(offset, 30);
+    const data = await slice(offset + 30 + header.getUint16(26,true) + header.getUint16(28,true), length);
+    if (!method) return new Blob([data]);
+    const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    const reader = stream.getReader();
+    const parts = [];
+    let count = 0;
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      count += value.length;
+      if (count > expected) {
+        await reader.cancel();
+        throw Error("Oversize entry");
+      }
+      parts.push(value);
+    }
+    return new Blob(parts);
+  }
+  const names = [...entries.keys()];
+  const images = names.filter(n => /\.(png|jpe?g|webp|gif|bmp)$/i.test(n) && !n.startsWith("__MACOSX/"));
+  let cover;
+  const opf = names.find(n => /\.opf$/i.test(n));
+  if (opf) {
+    const xml = await (await extract(opf, 1048576)).text();
+    const doc = new DOMParser().parseFromString(xml, "application/xml");
+    const tags = name => [...doc.getElementsByTagNameNS("*", name)];
+    setDetails(tags("title")[0]?.textContent.trim(), tags("creator")[0]?.textContent.trim());
+    const id = tags("meta").find(m => m.getAttribute("name") === "cover")?.getAttribute("content");
+    const item = tags("item").find(x => x.getAttribute("properties")?.split(/\s+/).includes("cover-image") ||
+      (id && x.getAttribute("id") === id));
+    const href = item?.getAttribute("href");
+    if (href) cover = decodeURIComponent(new URL(href, "https://book.invalid/" + opf).pathname.slice(1));
+  }
+  if (!images.includes(cover)) cover = images.find(n => /cover/i.test(n)) ||
+    images.sort((a,b) => a.localeCompare(b, undefined, {numeric:true}))[0];
+  return extract(cover, 4194304);
+}
+
+async function setupBookshelf(files, initial) {
+  const byId = id => document.getElementById(id);
+  const grid = byId("book-grid"), shelf = byId("book-shelf"), search = byId("find-book");
+  const folders = files.filter(f => f.isDirectory);
+  const fullPath = name => currentPath.replace(/\/$/, "") + "/" + name;
+  for (const folder of folders) {
+    const link = document.createElement("a");
+    link.href = "/files?path=" + encodeURIComponent(fullPath(folder.name));
+    link.textContent = folder.name + " /";
+    byId("shelf-folders").append(link);
+  }
+  // Combine the two transfer destinations on the landing page without scanning the SD card.
+  const library = [...files];
+  if (currentPath === "/") {
+    for (const folder of folders.filter(f => /^(books|comics)$/i.test(f.name))) {
+      const path = fullPath(folder.name);
+      try {
+        const response = await fetch("/api/files?path=" + encodeURIComponent(path) + "&_=" + Date.now());
+        if (!response.ok) throw Error("Cannot read shelf");
+        for (const file of await response.json()) library.push({...file, folder: path});
+      } catch {
+        showNotification("Could not load " + folder.name, "warning");
+      }
+    }
+  }
+  const books = library.filter(f => !f.isDirectory && /\.(epub|cbz|txt|xtch?)$/i.test(f.name))
+    .sort((a,b) => a.name.localeCompare(b.name, undefined, {numeric:true}));
+  function filter() {
+    const query = search.value.trim().toLowerCase();
+    let count = 0;
+    for (const card of grid.children) {
+      card.hidden = !(card.title + " " + card.textContent).toLowerCase().includes(query);
+      if (!card.hidden) count++;
+    }
+    byId("shelf-count").textContent = !books.length ? "No books here yet. Open a folder or upload a book." :
+      count ? count + (count === 1 ? " title" : " titles") : "No matching books";
+  }
+  search.oninput = filter;
+  let queue = Promise.resolve();
+  const observer = new IntersectionObserver(events => {
+    for (const event of events) {
+      if (!event.isIntersecting) continue;
+      const card = event.target;
+      observer.unobserve(card);
+      queue = queue.then(async () => {
+        const bounds = card.getBoundingClientRect();
+        if (shelf.hidden || card.hidden || bounds.bottom < 0 || bounds.top > innerHeight) {
+          observer.observe(card);
+          return;
+        }
+        const blob = await readShelfCover(card.downloadPath, card.bookSize, (title, author) => {
+          if (title) card.querySelector("strong").textContent = title;
+          if (author) card.querySelector("small").textContent = author;
+          if (search.value) filter();
+        });
+        const img = new Image();
+        img.alt = "";
+        img.src = URL.createObjectURL(blob);
+        try {
+          await img.decode();
+          // Keep only a thumbnail after decoding each full resolution cover.
+          const thumb = document.createElement("canvas");
+          const scale = Math.min(1, 360 / img.naturalWidth, 540 / img.naturalHeight);
+          thumb.width = Math.max(1, Math.round(img.naturalWidth * scale));
+          thumb.height = Math.max(1, Math.round(img.naturalHeight * scale));
+          thumb.getContext("2d").drawImage(img, 0, 0, thumb.width, thumb.height);
+          const preview = new Image();
+          preview.alt = "";
+          preview.src = thumb.toDataURL("image/jpeg", 0.84);
+          card.firstElementChild.replaceChildren(preview);
+        } finally { URL.revokeObjectURL(img.src); }
+      }).catch(() => {}); // Keep the typeset cover for unsupported or missing artwork.
+    }
+  });
+  for (const book of books) {
+    const card = document.createElement("a");
+    card.downloadPath = book.folder ? book.folder + "/" + book.name : fullPath(book.name);
+    card.bookSize = book.size;
+    card.href = downloadUrl(card.downloadPath);
+    card.download = book.name;
+    card.title = "Download " + book.name;
+    const title = book.name.replace(/\.[^.]+$/, "").replaceAll("_"," ");
+    card.innerHTML = "<span><b></b></span><strong></strong><small></small>";
+    card.querySelector("b").textContent = card.querySelector("strong").textContent = title;
+    card.querySelector("small").textContent = book.name.split(".").pop().toUpperCase() + " · " + formatFileSize(book.size);
+    grid.append(card);
+    if (/\.(epub|cbz)$/i.test(book.name)) observer.observe(card);
+  }
+  function show(covers) {
+    byId("file-table").hidden = covers;
+    document.querySelector(".delete-action-btn").hidden = covers;
+    shelf.hidden = search.hidden = !covers;
+    byId("show-covers").setAttribute("aria-pressed", String(covers));
+    byId("show-list").setAttribute("aria-pressed", String(!covers));
+  }
+  byId("show-covers").onclick = () => show(true);
+  byId("show-list").onclick = () => show(false);
+  filter();
+  show(initial && (books.length > 0 || /^\/(Books|Comics)(\/|$)/i.test(currentPath)));
+}

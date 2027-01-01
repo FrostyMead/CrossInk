@@ -8,11 +8,15 @@
 #include <HalStorage.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <Memory.h>
 #include <Xtc.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
+#include <string_view>
 
 #include "BookActions.h"
 #include "CrossPointSettings.h"
@@ -24,16 +28,60 @@
 #include "activities/util/ConfirmationActivity.h"
 #include "activities/util/OptionSelectionActivity.h"
 #include "components/CompactHeader.h"
+#include "components/TouchHeaderBackButton.h"
 #include "components/UITheme.h"
-#include "components/icons/book.h"
+#include "components/UiAppHelpers.h"
 #include "fontIds.h"
 
 namespace {
-constexpr int kCoverCornerRadius = 2;
+constexpr int kCoverCornerRadius = 10;
 constexpr int kGridColumns = 3;
+constexpr int kTitleStripHeight = 32;
+constexpr int kTitleGridGap = 8;
+constexpr int kCoverTitleGap = 5;
+constexpr int kSelectionPadding = 4;
+constexpr int kSelectionOutlineGap = 2;
+constexpr int kSelectionOuterInset = kSelectionPadding + kSelectionOutlineGap;
 constexpr unsigned long kLongPressMs = 1000;
+constexpr unsigned long kActionFeedbackMs = 1000;
 constexpr float kCircleRadians = 6.2831853f;
 constexpr float kCircleRadiansPerPercent = kCircleRadians / 100.0f;
+
+bool isSystemLibraryEntry(const std::string_view name) {
+  if (name.empty() || name.front() == '.') return true;
+  return name == "System Volume Information" || name == "$RECYCLE.BIN" || name == "desktop.ini" ||
+         name == "Thumbs.db" || name == "IndexerVolumeGuid" || name == "WPSettings.dat" || name.rfind("._", 0) == 0;
+}
+
+bool isSupportedBookFile(const std::string_view name) {
+  return FsHelpers::hasEpubExtension(name) || FsHelpers::hasXtcExtension(name) || FsHelpers::hasTxtExtension(name) ||
+         FsHelpers::hasMarkdownExtension(name);
+}
+
+std::string buildLibraryPath(const std::string& directory, const char* name) {
+  std::string path;
+  path.reserve(directory.size() + std::strlen(name) + 1);
+  path = directory;
+  if (path.empty() || path.back() != '/') path += '/';
+  path += name;
+  return path;
+}
+
+std::string titleFromBookPath(const std::string& path) {
+  const size_t slash = path.find_last_of('/');
+  const size_t nameStart = slash == std::string::npos ? 0 : slash + 1;
+  const size_t extension = path.find_last_of('.');
+  const size_t nameLength =
+      extension != std::string::npos && extension > nameStart ? extension - nameStart : std::string::npos;
+  return path.substr(nameStart, nameLength);
+}
+
+std::string nameFromPath(const std::string& path) {
+  const size_t slash = path.find_last_of('/');
+  return path.substr(slash == std::string::npos ? 0 : slash + 1);
+}
+
+bool isLibraryRootPath(const std::string& path) { return path == "/Books" || path == "/Comics"; }
 
 void drawInlineProgressCircle(const GfxRenderer& renderer, const int x, const int y, const int size,
                               const float progressPercent) {
@@ -129,10 +177,17 @@ int moveVerticalInGrid(const int currentIndex, const int totalItems, const int c
   return std::max(previousPageStart, previousPageCandidate);
 }
 
-void updateRecentBookCoverPath(const RecentBook& book, const std::string& coverBmpPath) {
-  if (!RECENT_BOOKS.updateBook(book.path, book.title, book.author, coverBmpPath)) {
+void updateRecentBookCover(const RecentBook& book, const bool inRecentStore) {
+  if (!inRecentStore) return;
+  if (!RECENT_BOOKS.updateBook(book.path, book.title, book.author, book.coverBmpPath, book.coverState)) {
     LOG_ERR("RBGA", "failed to update recent book metadata: %s", book.path.c_str());
   }
+}
+
+void markCoverMissing(RecentBook& book, const bool inRecentStore) {
+  book.coverBmpPath.clear();
+  book.coverState = RecentBook::CoverState::Missing;
+  updateRecentBookCover(book, inRecentStore);
 }
 
 bool hasThumbnailPlaceholder(const std::string& coverBmpPath) {
@@ -186,8 +241,8 @@ std::string getReusableCoverPath(const RecentBook& book) {
   return book.coverBmpPath;
 }
 
-void ensureReusableCoverPath(RecentBook& book) {
-  if (hasThumbnailPlaceholder(book.coverBmpPath)) {
+void ensureReusableCoverPath(RecentBook& book, const bool inRecentStore) {
+  if (book.coverState == RecentBook::CoverState::Missing || hasThumbnailPlaceholder(book.coverBmpPath)) {
     return;
   }
 
@@ -197,24 +252,251 @@ void ensureReusableCoverPath(RecentBook& book) {
   }
 
   book.coverBmpPath = reusablePath;
-  updateRecentBookCoverPath(book, reusablePath);
+  updateRecentBookCover(book, inRecentStore);
 }
 }  // namespace
 
-void RecentBooksGridActivity::loadRecentBooks() {
-  recentBooks.clear();
-  const auto& books = RECENT_BOOKS.getBooks();
-  recentBooks.reserve(std::min(books.size(), static_cast<size_t>(MAX_GRID_BOOKS)));
-
-  for (const auto& book : books) {
-    if (recentBooks.size() >= MAX_GRID_BOOKS) break;
-    if (!Storage.exists(book.path.c_str())) continue;
-    recentBooks.push_back(BookState{book});
+void RecentBooksGridActivity::clearScanDirectories() {
+  for (auto& directory : scanDirectories) {
+    std::string{}.swap(directory);
   }
+}
+
+void RecentBooksGridActivity::appendBookFile(const std::string& path) {
+  BookState entry;
+  entry.book.path = path;
+  considerEntry(std::move(entry));
+}
+
+void RecentBooksGridActivity::discoverBooks() {
+  if (!scanNameBuffer) return;
+
+  clearScanDirectories();
+  scanDirectories[0] = "/";
+  size_t directoryCount = 1;
+  size_t directoryIndex = 0;
+  bool directoryLimitReached = false;
+
+  while (directoryIndex < directoryCount) {
+    const std::string directoryPath = scanDirectories[directoryIndex++];
+    auto directory = Storage.open(directoryPath.c_str());
+    if (!directory || !directory.isDirectory()) {
+      if (directory) directory.close();
+      LOG_ERR("RBGA", "failed to scan library directory: %s", directoryPath.c_str());
+      continue;
+    }
+    directory.rewindDirectory();
+
+    for (auto entry = directory.openNextFile(); entry; entry = directory.openNextFile()) {
+      entry.getName(scanNameBuffer.get(), SCAN_NAME_BUFFER_SIZE);
+      const bool isDirectory = entry.isDirectory();
+      entry.close();
+
+      const std::string_view name(scanNameBuffer.get());
+      if (isSystemLibraryEntry(name)) continue;
+
+      const std::string fullPath = buildLibraryPath(directoryPath, scanNameBuffer.get());
+      if (isDirectory) {
+        // Books and Comics are browsed through their own shelves. The virtual
+        // Unsorted collection only preserves files that still live elsewhere.
+        if (isLibraryRootPath(fullPath)) continue;
+        if (directoryCount < MAX_SCAN_DIRECTORIES) {
+          scanDirectories[directoryCount++] = fullPath;
+        } else {
+          directoryLimitReached = true;
+        }
+        continue;
+      }
+      if (!isSupportedBookFile(name)) continue;
+      appendBookFile(fullPath);
+    }
+
+#ifndef SIMULATOR
+    if (directory.allocationFailed()) {
+      LOG_ERR("RBGA", "library scan stopped early after directory-entry allocation failed");
+      directory.close();
+      break;
+    }
+#endif
+    directory.close();
+  }
+
+  clearScanDirectories();
+  if (directoryLimitReached) {
+    LOG_ERR("RBGA", "library scan reached the %u-directory safety limit", static_cast<unsigned>(MAX_SCAN_DIRECTORIES));
+  }
+}
+
+bool RecentBooksGridActivity::hasUnsortedBooks() {
+  if (!scanNameBuffer) return false;
+
+  clearScanDirectories();
+  scanDirectories[0] = "/";
+  size_t directoryCount = 1;
+  size_t directoryIndex = 0;
+
+  while (directoryIndex < directoryCount) {
+    const std::string directoryPath = scanDirectories[directoryIndex++];
+    auto directory = Storage.open(directoryPath.c_str());
+    if (!directory || !directory.isDirectory()) {
+      if (directory) directory.close();
+      continue;
+    }
+    directory.rewindDirectory();
+
+    for (auto entry = directory.openNextFile(); entry; entry = directory.openNextFile()) {
+      entry.getName(scanNameBuffer.get(), SCAN_NAME_BUFFER_SIZE);
+      const bool isDirectory = entry.isDirectory();
+      entry.close();
+
+      const std::string_view name(scanNameBuffer.get());
+      if (isSystemLibraryEntry(name)) continue;
+
+      const std::string fullPath = buildLibraryPath(directoryPath, scanNameBuffer.get());
+      if (isDirectory) {
+        if (!isLibraryRootPath(fullPath) && directoryCount < MAX_SCAN_DIRECTORIES) {
+          scanDirectories[directoryCount++] = fullPath;
+        }
+      } else if (isSupportedBookFile(name)) {
+        directory.close();
+        clearScanDirectories();
+        return true;
+      }
+    }
+    directory.close();
+  }
+
+  clearScanDirectories();
+  return false;
+}
+
+void RecentBooksGridActivity::loadDirectory() {
+  auto directory = Storage.open(currentDirectory.c_str());
+  if (!directory || !directory.isDirectory()) {
+    if (directory) directory.close();
+    LOG_ERR("RBGA", "failed to open library directory: %s", currentDirectory.c_str());
+    return;
+  }
+  directory.rewindDirectory();
+
+  for (auto entry = directory.openNextFile(); entry; entry = directory.openNextFile()) {
+    entry.getName(scanNameBuffer.get(), SCAN_NAME_BUFFER_SIZE);
+    const bool isDirectory = entry.isDirectory();
+    entry.close();
+
+    const std::string_view name(scanNameBuffer.get());
+    if (isSystemLibraryEntry(name)) continue;
+
+    const std::string fullPath = buildLibraryPath(currentDirectory, scanNameBuffer.get());
+    if (isDirectory) {
+      RecentBook folder;
+      folder.path = fullPath;
+      considerEntry(BookState{std::move(folder), -1.0f, false, false, true, false});
+    } else if (isSupportedBookFile(name)) {
+      appendBookFile(fullPath);
+    }
+  }
+
+#ifndef SIMULATOR
+  if (directory.allocationFailed()) {
+    LOG_ERR("RBGA", "library directory stopped early after directory-entry allocation failed");
+  }
+#endif
+  directory.close();
+}
+
+bool RecentBooksGridActivity::shelfLess(const BookState& a, const BookState& b) {
+  if (a.isUnsortedCollection != b.isUnsortedCollection) return a.isUnsortedCollection;
+  if (a.isDirectory != b.isDirectory) return a.isDirectory;
+  // Cover generation can change the displayed title between scans. Keep
+  // the cursor stable even for identical titles and case-equivalent paths.
+  if (FsHelpers::naturalLess(a.book.path, b.book.path)) return true;
+  if (FsHelpers::naturalLess(b.book.path, a.book.path)) return false;
+  return a.book.path < b.book.path;
+}
+
+void RecentBooksGridActivity::considerEntry(BookState entry) {
+  ++shelfSize;
+  const auto before = [this](const BookState& a, const BookState& b) {
+    return backwards ? shelfLess(b, a) : shelfLess(a, b);
+  };
+  if (!boundary.book.path.empty() && !before(boundary, entry)) return;
+  if (static_cast<int>(recentBooks.size()) == windowLimit) {
+    if (!before(entry, recentBooks.front())) return;
+    std::pop_heap(recentBooks.begin(), recentBooks.end(), before);
+    recentBooks.pop_back();
+  }
+  recentBooks.push_back(std::move(entry));
+  std::push_heap(recentBooks.begin(), recentBooks.end(), before);
+}
+
+void RecentBooksGridActivity::loadBooks(const int start) {
+  const int last = shelfSize > 0 ? ((shelfSize - 1) / MAX_LIBRARY_BOOKS) * MAX_LIBRARY_BOOKS : 0;
+  // Wrapping directly from the first to the last window needs only the tail.
+  backwards = start > 0 && (start < windowStart || (windowStart == 0 && start == last));
+  windowLimit = backwards && start == last ? shelfSize - start : MAX_LIBRARY_BOOKS;
+  if (start > 0 && !recentBooks.empty() && !(backwards && start == last)) {
+    boundary = std::move(backwards ? recentBooks.front() : recentBooks.back());
+  }
+  windowStart = start;
+  shelfSize = 0;
+  loadedPageStart = NO_PAGE_LOADED;
+  recentBooks.clear();
+  recentBooks.reserve(MAX_LIBRARY_BOOKS);
+  if (!scanNameBuffer) return;
+  if (showingUnsorted) {
+    discoverBooks();
+  } else {
+    loadDirectory();
+  }
+  if (isAtLibraryRoot() && section == LibrarySection::Books && hasUnsortedBooks()) {
+    RecentBook unsorted;
+    unsorted.path = "/";
+    unsorted.title = tr(STR_UNSORTED);
+    considerEntry(BookState{std::move(unsorted), -1.0f, false, false, true, true});
+  }
+  boundary = {};
+  std::sort(recentBooks.begin(), recentBooks.end(), shelfLess);
+  // A changed card or partial scan can invalidate the previous cursor.
+  if (start && static_cast<int>(recentBooks.size()) != std::min(MAX_LIBRARY_BOOKS, shelfSize - start)) {
+    loadBooks();
+    return;
+  }
+
+  // Resolve metadata only for retained entries, never for discarded candidates.
+  const auto& storedBooks = RECENT_BOOKS.getBooks();
+  for (auto& state : recentBooks) {
+    if (state.isUnsortedCollection) continue;
+    auto& book = state.book;
+    if (state.isDirectory) {
+      book.title = nameFromPath(book.path);
+      continue;
+    }
+    const auto stored = std::find(storedBooks.begin(), storedBooks.end(), book);
+    if (stored != storedBooks.end()) {
+      book = *stored;
+      state.inRecentStore = true;
+    } else {
+      book.title = titleFromBookPath(book.path);
+      book.coverBmpPath = getReusableCoverPath(book);
+    }
+  }
+}
+
+void RecentBooksGridActivity::selectGlobal(const int index) {
+  const int start = (index / MAX_LIBRARY_BOOKS) * MAX_LIBRARY_BOOKS;
+  if (start != windowStart) {
+    RenderLock lock(*this);
+    loadBooks(start);
+  }
+  selectorIndex = std::clamp(index - windowStart, 0, std::max(0, static_cast<int>(recentBooks.size()) - 1));
+  ensureProgressLoaded(selectorIndex);
+  requestUpdate();
 }
 
 void RecentBooksGridActivity::ensureProgressLoaded(const int index) {
   if (index < 0 || index >= static_cast<int>(recentBooks.size())) return;
+  if (recentBooks[index].isDirectory) return;
   if (recentBooks[index].progressLoaded) {
     return;
   }
@@ -228,11 +510,12 @@ void RecentBooksGridActivity::loadPageCovers(int pageStart) {
 
   bool needsGeneration = false;
   for (int i = pageStart; i < pageEnd; ++i) {
-    RecentBook& book = recentBooks[i].book;
-    ensureReusableCoverPath(book);
+    BookState& state = recentBooks[i];
+    if (state.isDirectory) continue;
+    RecentBook& book = state.book;
+    ensureReusableCoverPath(book, state.inRecentStore);
     if (book.coverBmpPath.empty()) {
-      needsGeneration = true;
-      break;
+      continue;
     }
     const std::string thumbPath = UITheme::getCoverThumbPath(book.coverBmpPath, COVER_WIDTH, COVER_HEIGHT);
     if (needsCoverThumbGeneration(book, thumbPath)) {
@@ -251,13 +534,23 @@ void RecentBooksGridActivity::loadPageCovers(int pageStart) {
   int processedCount = 0;
 
   for (int i = pageStart; i < pageEnd; ++i) {
-    RecentBook& book = recentBooks[i].book;
-    const std::string coverPath =
-        book.coverBmpPath.empty() ? "" : UITheme::getCoverThumbPath(book.coverBmpPath, COVER_WIDTH, COVER_HEIGHT);
+    BookState& state = recentBooks[i];
+    if (state.isDirectory) {
+      processedCount++;
+      continue;
+    }
+    RecentBook& book = state.book;
+    if (book.coverBmpPath.empty()) {
+      processedCount++;
+      continue;
+    }
+    const std::string coverPath = UITheme::getCoverThumbPath(book.coverBmpPath, COVER_WIDTH, COVER_HEIGHT);
     if (needsCoverThumbGeneration(book, coverPath)) {
       if (FsHelpers::hasEpubExtension(book.path)) {
         Epub epub(book.path, "/.crosspoint");
-        if (epub.load(true, true)) {
+        if (epub.load(true, true, Epub::XLocationLoadMode::Skip)) {
+          if (!epub.getTitle().empty()) book.title = epub.getTitle();
+          book.author = epub.getAuthor();
           if (!showingLoading) {
             showingLoading = true;
             popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
@@ -266,15 +559,16 @@ void RecentBooksGridActivity::loadPageCovers(int pageStart) {
           if (epub.generateThumbBmp(COVER_WIDTH, COVER_HEIGHT, &renderer, SETTINGS.getReaderFontId())) {
             const std::string reusablePath = epub.getThumbBmpPath();
             book.coverBmpPath = reusablePath;
-            updateRecentBookCoverPath(book, reusablePath);
-          } else {
-            updateRecentBookCoverPath(book, "");
-            book.coverBmpPath = "";
+            updateRecentBookCover(book, state.inRecentStore);
+          } else if (!epub.hasCoverImage()) {
+            markCoverMissing(book, state.inRecentStore);
           }
         }
       } else if (FsHelpers::hasXtcExtension(book.path)) {
         Xtc xtc(book.path, "/.crosspoint");
         if (xtc.load()) {
+          if (!xtc.getTitle().empty()) book.title = xtc.getTitle();
+          book.author = xtc.getAuthor();
           if (!showingLoading) {
             showingLoading = true;
             popupRect = GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
@@ -283,10 +577,7 @@ void RecentBooksGridActivity::loadPageCovers(int pageStart) {
           if (xtc.generateThumbBmp(COVER_WIDTH, COVER_HEIGHT)) {
             const std::string reusablePath = xtc.getThumbBmpPath();
             book.coverBmpPath = reusablePath;
-            updateRecentBookCoverPath(book, reusablePath);
-          } else {
-            updateRecentBookCoverPath(book, "");
-            book.coverBmpPath = "";
+            updateRecentBookCover(book, state.inRecentStore);
           }
         }
       }
@@ -300,9 +591,74 @@ void RecentBooksGridActivity::loadPageCovers(int pageStart) {
   }
 }
 
+bool RecentBooksGridActivity::isAtLibraryRoot() const { return !showingUnsorted && currentDirectory == libraryRoot; }
+
+const char* RecentBooksGridActivity::sectionTitle() const {
+  return section == LibrarySection::Books ? tr(STR_BOOKS) : tr(STR_COMICS);
+}
+
+std::string RecentBooksGridActivity::headerTitle() const {
+  if (showingUnsorted) return tr(STR_UNSORTED);
+  if (isAtLibraryRoot()) return sectionTitle();
+  return nameFromPath(currentDirectory);
+}
+
+void RecentBooksGridActivity::openEntry(const int index) {
+  if (index < 0 || index >= static_cast<int>(recentBooks.size())) return;
+  const BookState& state = recentBooks[index];
+  if (!state.isDirectory) {
+    onSelectBook(state.book.path);
+    return;
+  }
+
+  showingUnsorted = state.isUnsortedCollection;
+  currentDirectory = showingUnsorted ? "/" : state.book.path;
+  selectorIndex = 0;
+  loadedPageStart = NO_PAGE_LOADED;
+  loadBooks();
+  ensureProgressLoaded(selectorIndex);
+  requestUpdate(true);
+}
+
+void RecentBooksGridActivity::navigateBack() {
+  if (isAtLibraryRoot()) {
+    onGoHome();
+    return;
+  }
+
+  if (showingUnsorted) {
+    showingUnsorted = false;
+    currentDirectory = libraryRoot;
+  } else {
+    const size_t slash = currentDirectory.find_last_of('/');
+    currentDirectory = slash == std::string::npos || slash == 0 ? libraryRoot : currentDirectory.substr(0, slash);
+    if (currentDirectory.size() < libraryRoot.size() ||
+        currentDirectory.compare(0, libraryRoot.size(), libraryRoot) != 0) {
+      currentDirectory = libraryRoot;
+    }
+  }
+
+  selectorIndex = 0;
+  loadedPageStart = NO_PAGE_LOADED;
+  loadBooks();
+  ensureProgressLoaded(selectorIndex);
+  requestUpdate(true);
+}
+
 void RecentBooksGridActivity::onEnter() {
   Activity::onEnter();
-  loadRecentBooks();
+  // The reusable scan buffer is too large for the activity task's small stack.
+  scanNameBuffer = makeUniqueNoThrow<char[]>(SCAN_NAME_BUFFER_SIZE);
+  if (!scanNameBuffer) {
+    LOG_ERR("RBGA", "library scan name buffer allocation failed (%u bytes)",
+            static_cast<unsigned>(SCAN_NAME_BUFFER_SIZE));
+  }
+  for (const char* root : {"/Books", "/Comics"}) {
+    if (!Storage.exists(root) && !Storage.mkdir(root, true)) {
+      LOG_ERR("RBGA", "failed to create library root: %s", root);
+    }
+  }
+  loadBooks();
   selectorIndex = 0;
   loadedPageStart = NO_PAGE_LOADED;
   ensureProgressLoaded(selectorIndex);
@@ -312,9 +668,56 @@ void RecentBooksGridActivity::onEnter() {
 void RecentBooksGridActivity::onExit() {
   Activity::onExit();
   recentBooks.clear();
+  scanNameBuffer.reset();
+  clearScanDirectories();
+}
+
+int RecentBooksGridActivity::bookIndexFromPoint(const int x, const int y) {
+  if (recentBooks.empty()) return -1;
+
+  const auto pageWidth = renderer.getScreenWidth();
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int contentTop = CompactHeader::contentTop(metrics);
+  const int gridSpacing = metrics.verticalSpacing;
+  const int rowSpacing = gridSpacing + 4;
+  const int titleLineHeight = renderer.getLineHeight(UI_10_FONT_ID);
+  const int tileHeight = COVER_HEIGHT + kCoverTitleGap + titleLineHeight;
+  const int totalGridWidth = kGridColumns * COVER_WIDTH + (kGridColumns - 1) * gridSpacing;
+  const int startXOffset = (pageWidth - totalGridWidth) / 2;
+  const int totalBooks = static_cast<int>(recentBooks.size());
+  const int safeSelector = std::clamp(selectorIndex, 0, totalBooks - 1);
+  const int currentPage = (safeSelector / BOOKS_PER_PAGE);
+  const int pageStart = currentPage * BOOKS_PER_PAGE;
+  const int pageCount = std::min(BOOKS_PER_PAGE, totalBooks - pageStart);
+
+  for (int i = 0; i < pageCount; ++i) {
+    const int col = i % kGridColumns;
+    const int row = i / kGridColumns;
+    const int coverX = startXOffset + col * (COVER_WIDTH + gridSpacing);
+    const int coverY = contentTop + kTitleStripHeight + kTitleGridGap + row * (tileHeight + rowSpacing);
+    const int hitX = coverX - kSelectionOuterInset;
+    const int hitY = coverY - kSelectionOuterInset;
+    const int hitWidth = COVER_WIDTH + kSelectionOuterInset * 2;
+    const int hitHeight = tileHeight + kSelectionOuterInset * 2;
+    if (x >= hitX && x < hitX + hitWidth && y >= hitY && y < hitY + hitHeight) {
+      return pageStart + i;
+    }
+  }
+
+  return -1;
 }
 
 void RecentBooksGridActivity::loop() {
+  if (pendingCacheDeletedFeedback && millis() - cacheDeletedFeedbackShowTime >= kActionFeedbackMs) {
+    pendingCacheDeletedFeedback = false;
+    requestUpdate();
+    return;
+  }
+
+  if (TouchHeaderBackButton::wasTapped(mappedInput, TouchHeaderBackButton::compactHeaderRect(renderer))) {
+    navigateBack();
+    return;
+  }
   if (longPressFired) {
     if (!mappedInput.isPressed(MappedInputManager::Button::Confirm)) {
       longPressFired = false;
@@ -323,45 +726,84 @@ void RecentBooksGridActivity::loop() {
   }
 
   if (!recentBooks.empty() && selectorIndex >= 0 && selectorIndex < static_cast<int>(recentBooks.size()) &&
-      mappedInput.isPressed(MappedInputManager::Button::Confirm) && mappedInput.getHeldTime() >= kLongPressMs) {
+      !recentBooks[selectorIndex].isDirectory && mappedInput.isPressed(MappedInputManager::Button::Confirm) &&
+      mappedInput.getHeldTime() >= kLongPressMs) {
     longPressFired = true;
     showBookActionMenu(selectorIndex, true);
     return;
   }
 
+  int touchX = 0;
+  int touchY = 0;
+  if (mappedInput.isScreenTouchLongPress(touchX, touchY, kLongPressMs)) {
+    const int touchedIndex = bookIndexFromPoint(touchX, touchY);
+    if (touchedIndex >= 0) {
+      selectorIndex = touchedIndex;
+      ensureProgressLoaded(selectorIndex);
+      if (recentBooks[selectorIndex].isDirectory) return;
+      mappedInput.suppressNextTouchTap();
+      longPressFired = true;
+      showBookActionMenu(selectorIndex, true);
+      return;
+    }
+  }
+
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
     if (!recentBooks.empty() && selectorIndex >= 0 && selectorIndex < static_cast<int>(recentBooks.size())) {
-      LOG_DBG("RBGA", "Selected recent book: %s", recentBooks[selectorIndex].book.path.c_str());
-      onSelectBook(recentBooks[selectorIndex].book.path);
+      openEntry(selectorIndex);
       return;
     }
   }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    onGoHome();
+    navigateBack();
     return;
   }
 
-  const int listSize = static_cast<int>(recentBooks.size());
+  const int listSize = shelfSize;
   enum class NavDirection { Right, Left, Down, Up };
   auto handleNav = [this, listSize](NavDirection direction) {
+    int index = windowStart + selectorIndex;
     switch (direction) {
       case NavDirection::Right:
-        selectorIndex = moveHorizontalInGrid(selectorIndex, listSize, true);
+        index = moveHorizontalInGrid(index, listSize, true);
         break;
       case NavDirection::Left:
-        selectorIndex = moveHorizontalInGrid(selectorIndex, listSize, false);
+        index = moveHorizontalInGrid(index, listSize, false);
         break;
       case NavDirection::Down:
-        selectorIndex = moveVerticalInGrid(selectorIndex, listSize, kGridColumns, BOOKS_PER_PAGE, true);
+        index = moveVerticalInGrid(index, listSize, kGridColumns, BOOKS_PER_PAGE, true);
         break;
       case NavDirection::Up:
-        selectorIndex = moveVerticalInGrid(selectorIndex, listSize, kGridColumns, BOOKS_PER_PAGE, false);
+        index = moveVerticalInGrid(index, listSize, kGridColumns, BOOKS_PER_PAGE, false);
         break;
     }
-    ensureProgressLoaded(selectorIndex);
-    requestUpdate();
+    selectGlobal(index);
   };
+  auto handlePageSwipe = [this, listSize](const bool nextPage) {
+    const int index = windowStart + selectorIndex;
+    selectGlobal(nextPage ? ButtonNavigator::nextPageIndex(index, listSize, BOOKS_PER_PAGE)
+                          : ButtonNavigator::previousPageIndex(index, listSize, BOOKS_PER_PAGE));
+  };
+
+  const auto swipe = mappedInput.wasSwipe();
+  if (swipe != MappedInputManager::SwipeDir::None) {
+    if (listSize > BOOKS_PER_PAGE) {
+      const bool nextPage = swipe == MappedInputManager::SwipeDir::Left || swipe == MappedInputManager::SwipeDir::Up;
+      handlePageSwipe(nextPage);
+    }
+    return;
+  }
+
+  if (mappedInput.wasScreenTapped(touchX, touchY)) {
+    const int touchedIndex = bookIndexFromPoint(touchX, touchY);
+    if (touchedIndex >= 0) {
+      selectorIndex = touchedIndex;
+      ensureProgressLoaded(selectorIndex);
+      openEntry(selectorIndex);
+      return;
+    }
+  }
 
   buttonNavigator.onRelease({MappedInputManager::Button::Right}, [&] { handleNav(NavDirection::Right); });
   buttonNavigator.onRelease({MappedInputManager::Button::Left}, [&] { handleNav(NavDirection::Left); });
@@ -375,7 +817,17 @@ void RecentBooksGridActivity::loop() {
 }
 
 void RecentBooksGridActivity::reloadAfterBookAction() {
-  loadRecentBooks();
+  const int previousIndex = windowStart + selectorIndex;
+  loadBooks();
+  if (previousIndex >= MAX_LIBRARY_BOOKS && shelfSize > 0) {
+    const int target = std::min(previousIndex, shelfSize - 1);
+    while (windowStart + MAX_LIBRARY_BOOKS <= target) {
+      const int next = windowStart + MAX_LIBRARY_BOOKS;
+      loadBooks(next);
+      if (windowStart != next) break;
+    }
+    selectorIndex = target - windowStart;
+  }
   if (recentBooks.empty()) {
     selectorIndex = 0;
   } else if (selectorIndex >= static_cast<int>(recentBooks.size())) {
@@ -390,11 +842,9 @@ void RecentBooksGridActivity::promptDeleteBook(const RecentBook& book) {
   const std::string path = book.path;
   auto handler = [this, path](const ActivityResult& res) {
     if (res.isCancelled) {
-      LOG_DBG("RBGA", "Delete cancelled");
       return;
     }
 
-    LOG_DBG("RBGA", "Attempting to delete: %s", path.c_str());
     BookActions::clearFileMetadata(path);
     if (!Storage.remove(path.c_str())) {
       LOG_ERR("RBGA", "Failed to delete file: %s", path.c_str());
@@ -413,11 +863,9 @@ void RecentBooksGridActivity::promptDeleteBook(const RecentBook& book) {
 void RecentBooksGridActivity::promptRemoveBook(const std::string& path, const std::string& title) {
   auto handler = [this, path](const ActivityResult& res) {
     if (res.isCancelled) {
-      LOG_DBG("RBGA", "Remove from recents cancelled");
       return;
     }
     if (RECENT_BOOKS.removeByPath(path)) {
-      LOG_DBG("RBGA", "Removed from recents: %s", path.c_str());
       reloadAfterBookAction();
     }
   };
@@ -429,15 +877,21 @@ void RecentBooksGridActivity::promptRemoveBook(const std::string& path, const st
 
 void RecentBooksGridActivity::showBookActionMenu(const int bookIndex, const bool ignoreInitialConfirmRelease) {
   if (bookIndex < 0 || bookIndex >= static_cast<int>(recentBooks.size())) return;
+  if (recentBooks[bookIndex].isDirectory) return;
 
-  const RecentBook book = recentBooks[bookIndex].book;
+  const BookState& state = recentBooks[bookIndex];
+  const RecentBook book = state.book;
   std::vector<FileBrowserActionActivity::MenuItem> items =
-      BookActions::buildBookActionItems(book.path, /*includeRemoveFromRecents=*/true);
+      BookActions::buildBookActionItems(book.path, state.inRecentStore);
+  if (BookActions::canSendNearby(book.path)) {
+    items.push_back({FileBrowserAction::SendNearby, StrId::STR_SEND_NEARBY_BOOK});
+  }
 
   startActivityForResult(
       std::make_unique<FileBrowserActionActivity>(renderer, mappedInput, book.title, std::move(items),
                                                   ignoreInitialConfirmRelease),
       [this, book](const ActivityResult& result) {
+        longPressFired = false;
         if (result.isCancelled) {
           return;
         }
@@ -461,8 +915,8 @@ void RecentBooksGridActivity::showBookActionMenu(const int bookIndex, const bool
                     if (!BookActions::clearBookCache(book.path)) {
                       LOG_ERR("RBGA", "Failed to clear book cache for: %s", book.path.c_str());
                     } else {
-                      BookActions::drawToast(renderer, tr(STR_BOOK_CACHE_DELETED));
-                      delay(1000);
+                      pendingCacheDeletedFeedback = true;
+                      cacheDeletedFeedbackShowTime = millis();
                     }
                   }
                   reloadAfterBookAction();
@@ -533,6 +987,9 @@ void RecentBooksGridActivity::showBookActionMenu(const int bookIndex, const bool
           case FileBrowserAction::RemoveFromRecents:
             promptRemoveBook(book.path, book.title);
             return;
+          case FileBrowserAction::SendNearby:
+            activityManager.goToNearbyBookSend(book.path, false);
+            return;
           case FileBrowserAction::PinFavorite:
           case FileBrowserAction::UnpinFavorite:
           case FileBrowserAction::SetSleepFolder:
@@ -553,15 +1010,17 @@ void RecentBooksGridActivity::render(RenderLock&&) {
   const auto pageHeight = renderer.getScreenHeight();
   const auto& metrics = UITheme::getInstance().getMetrics();
 
-  CompactHeader::drawTitle(renderer, tr(STR_MENU_RECENT_BOOKS));
+  const std::string title = headerTitle();
+  if (mappedInput.hasTouchHardware()) {
+    TouchHeaderBackButton::drawCompact(renderer, title.c_str());
+  } else {
+    CompactHeader::drawTitle(renderer, title.c_str());
+  }
   const int contentTop = CompactHeader::contentTop(metrics);
-  constexpr int titleStripHeight = 32;
-  constexpr int titleGridGap = 8;
-  constexpr int selectionPadding = 4;
-  constexpr int selectionOutlineGap = 2;
-  constexpr int selectionOuterInset = selectionPadding + selectionOutlineGap;
   const int gridSpacing = metrics.verticalSpacing;
   const int rowSpacing = gridSpacing + 4;
+  const int titleLineHeight = renderer.getLineHeight(UI_10_FONT_ID);
+  const int tileHeight = COVER_HEIGHT + kCoverTitleGap + titleLineHeight;
   const int totalGridWidth = kGridColumns * COVER_WIDTH + (kGridColumns - 1) * gridSpacing;
   const int startXOffset = (pageWidth - totalGridWidth) / 2;
 
@@ -572,7 +1031,10 @@ void RecentBooksGridActivity::render(RenderLock&&) {
   const int pageCount = std::min(BOOKS_PER_PAGE, totalBooks - pageStart);
 
   if (recentBooks.empty()) {
-    renderer.drawText(UI_10_FONT_ID, metrics.contentSidePadding, contentTop + 20, tr(STR_NO_RECENT_BOOKS));
+    const char* emptyLabel = showingUnsorted || !isAtLibraryRoot()
+                                 ? tr(STR_NO_FILES_FOUND)
+                                 : (section == LibrarySection::Books ? tr(STR_NO_BOOKS) : tr(STR_NO_COMICS));
+    renderer.drawText(UI_10_FONT_ID, metrics.contentSidePadding, contentTop + 20, emptyLabel);
   } else {
     if (selectorIndex >= 0 && selectorIndex < static_cast<int>(recentBooks.size())) {
       const int titleLh = renderer.getLineHeight(UI_10_FONT_ID);
@@ -580,7 +1042,7 @@ void RecentBooksGridActivity::render(RenderLock&&) {
       // grid top, rather than only within titleStripHeight, so it stays vertically
       // centered after the grid was nudged up.
       const int headerBottomY = CompactHeader::headerBottomY(metrics);
-      const int gridTopY = contentTop + titleStripHeight + titleGridGap;
+      const int gridTopY = contentTop + kTitleStripHeight + kTitleGridGap;
       const int titleY = headerBottomY + (gridTopY - headerBottomY - titleLh) / 2;
       const auto& selectedBook = recentBooks[selectorIndex];
       const bool hasProgress = selectedBook.progressLoaded && RecentBookProgress::hasPercent(selectedBook.progress);
@@ -617,18 +1079,33 @@ void RecentBooksGridActivity::render(RenderLock&&) {
       const int col = i % kGridColumns;
       const int row = i / kGridColumns;
       const int x = startXOffset + col * (COVER_WIDTH + gridSpacing);
-      const int y = contentTop + titleStripHeight + titleGridGap + row * (COVER_HEIGHT + rowSpacing);
+      const int y = contentTop + kTitleStripHeight + kTitleGridGap + row * (tileHeight + rowSpacing);
 
       const int bx = x;
       const int by = y;
       constexpr int bw = COVER_WIDTH;
       constexpr int bh = COVER_HEIGHT;
+      const bool selected = bookIdx == selectorIndex;
+      if (selected) {
+        renderer.fillRoundedRect(bx - kSelectionOuterInset, by - kSelectionOuterInset, bw + kSelectionOuterInset * 2,
+                                 tileHeight + kSelectionOuterInset * 2, kCoverCornerRadius + kSelectionOuterInset,
+                                 Color::LightGray);
+        renderer.drawRoundedRect(bx - kSelectionOuterInset, by - kSelectionOuterInset, bw + kSelectionOuterInset * 2,
+                                 tileHeight + kSelectionOuterInset * 2, 2, kCoverCornerRadius + kSelectionOuterInset,
+                                 true);
+      }
       bool drawn = false;
+      const BookState& state = recentBooks[bookIdx];
       const std::string thumbPath =
-          recentBooks[bookIdx].book.coverBmpPath.empty()
+          state.isDirectory || state.book.coverBmpPath.empty()
               ? ""
-              : UITheme::getCoverThumbPath(recentBooks[bookIdx].book.coverBmpPath, COVER_WIDTH, COVER_HEIGHT);
-      if (!thumbPath.empty() && Storage.exists(thumbPath.c_str())) {
+              : UITheme::getCoverThumbPath(state.book.coverBmpPath, COVER_WIDTH, COVER_HEIGHT);
+      if (state.isDirectory) {
+        renderer.fillRoundedRect(bx, by, bw, bh, kCoverCornerRadius, Color::White);
+        renderer.drawRoundedRect(bx, by, bw, bh, 2, kCoverCornerRadius, true);
+        drawLucideIcon(renderer, icon_folder_32, bx + (bw - 32) / 2, by + (bh - 32) / 2);
+        drawn = true;
+      } else if (!thumbPath.empty() && Storage.exists(thumbPath.c_str())) {
         FsFile file;
         if (Storage.openFileForRead("RBGA", thumbPath, file)) {
           Bitmap bmp(file);
@@ -648,17 +1125,26 @@ void RecentBooksGridActivity::render(RenderLock&&) {
       if (!drawn) {
         renderer.fillRoundedRect(bx, by, bw, bh, kCoverCornerRadius, Color::White);
         renderer.drawRoundedRect(bx, by, bw, bh, 2, kCoverCornerRadius, true);
-        renderer.drawIcon(BookIcon, bx + (bw - 32) / 2, by + (bh - 32) / 2, 32, 32);
+        drawLucideIcon(renderer, icon_book_marked_32, bx + (bw - 32) / 2, by + (bh - 32) / 2);
       }
-      if (bookIdx == static_cast<int>(selectorIndex)) {
-        renderer.drawRoundedRect(bx - selectionPadding, by - selectionPadding, bw + selectionPadding * 2,
-                                 bh + selectionPadding * 2, 3, kCoverCornerRadius + selectionPadding, true);
-        renderer.drawRoundedRect(bx - selectionOuterInset, by - selectionOuterInset, bw + selectionOuterInset * 2,
-                                 bh + selectionOuterInset * 2, 1, kCoverCornerRadius + selectionOuterInset, true);
-      }
+
+      const std::string& bookTitle = recentBooks[bookIdx].book.title;
+      const std::string visibleTitle = renderer.truncatedText(
+          UI_10_FONT_ID, bookTitle.empty() ? recentBooks[bookIdx].book.path.c_str() : bookTitle.c_str(),
+          bw + kSelectionPadding * 2, selected ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR);
+      const int titleWidth = renderer.getTextWidth(UI_10_FONT_ID, visibleTitle.c_str(),
+                                                   selected ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR);
+      renderer.drawText(UI_10_FONT_ID, bx + (bw - titleWidth) / 2, by + bh + kCoverTitleGap, visibleTitle.c_str(), true,
+                        selected ? EpdFontFamily::BOLD : EpdFontFamily::REGULAR);
     }
 
-    if (totalPages > 1) {
+    if (shelfSize > MAX_LIBRARY_BOOKS) {
+      char pages[32];
+      snprintf(pages, sizeof(pages), "%d / %d", windowStart / BOOKS_PER_PAGE + currentPage + 1,
+               (shelfSize + BOOKS_PER_PAGE - 1) / BOOKS_PER_PAGE);
+      renderer.drawText(UI_10_FONT_ID, (pageWidth - renderer.getTextWidth(UI_10_FONT_ID, pages)) / 2,
+                        pageHeight - metrics.buttonHintsHeight - renderer.getLineHeight(UI_10_FONT_ID), pages);
+    } else if (totalPages > 1) {
       constexpr int dotSize = 8;
       constexpr int dotSpacing = 6;
       const int totalDotWidth = totalPages * dotSize + (totalPages - 1) * dotSpacing;
@@ -677,8 +1163,13 @@ void RecentBooksGridActivity::render(RenderLock&&) {
 
   // The four physical hint slots are already occupied; Up/Down still navigate
   // the grid but are not rendered in this compact hint bar.
-  const auto labels = mappedInput.mapLabels(tr(STR_HOME), tr(STR_OPEN), tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
+  const auto labels = mappedInput.mapLabels(isAtLibraryRoot() ? tr(STR_HOME) : tr(STR_BACK), tr(STR_OPEN),
+                                            tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+
+  if (pendingCacheDeletedFeedback) {
+    GUI.drawPopup(renderer, tr(STR_BOOK_CACHE_DELETED));
+  }
 
   renderer.displayBuffer();
 

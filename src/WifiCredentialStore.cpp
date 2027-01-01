@@ -69,17 +69,19 @@ bool WifiCredentialStore::fromJson(JsonVariantConst doc) {
     credentials.push_back(std::move(cred));
   }
 
-  LOG_DBG("WCS", "Loaded %zu WiFi credentials from file", credentials.size());
-
   if (needsResave) {
     LOG_DBG("WCS", "Resaving JSON with obfuscated passwords");
-    saveToFile();
+    requestResave();
   }
 
   return true;
 }
 
 bool WifiCredentialStore::loadFromFile() {
+  credentials.clear();
+  lastConnectedSsid.clear();
+  loaded_ = true;
+
   const bool hasStoreFile = Storage.exists(getFilePath());
   if (PersistableStore<WifiCredentialStore>::loadFromFile()) {
     return true;
@@ -98,6 +100,11 @@ bool WifiCredentialStore::loadFromFile() {
   }
 
   return false;
+}
+
+void WifiCredentialStore::ensureLoaded() const {
+  if (loaded_) return;
+  const_cast<WifiCredentialStore*>(this)->loadFromFile();
 }
 
 bool WifiCredentialStore::loadFromBinaryFile() {
@@ -136,12 +143,13 @@ bool WifiCredentialStore::loadFromBinaryFile() {
 }
 
 bool WifiCredentialStore::addCredential(const std::string& ssid, const std::string& password) {
+  ensureLoaded();
+
   // Check if this SSID already exists and update it
   const auto cred = find_if(credentials.begin(), credentials.end(),
                             [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
   if (cred != credentials.end()) {
     cred->password = password;
-    LOG_DBG("WCS", "Updated credentials for: %s", ssid.c_str());
     return saveToFile();
   }
 
@@ -153,16 +161,16 @@ bool WifiCredentialStore::addCredential(const std::string& ssid, const std::stri
 
   // Add new credential
   credentials.push_back({ssid, password});
-  LOG_DBG("WCS", "Added credentials for: %s", ssid.c_str());
   return saveToFile();
 }
 
 bool WifiCredentialStore::removeCredential(const std::string& ssid) {
+  ensureLoaded();
+
   const auto cred = find_if(credentials.begin(), credentials.end(),
                             [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
   if (cred != credentials.end()) {
     credentials.erase(cred);
-    LOG_DBG("WCS", "Removed credentials for: %s", ssid.c_str());
     if (ssid == lastConnectedSsid) {
       clearLastConnectedSsid();
     }
@@ -172,6 +180,8 @@ bool WifiCredentialStore::removeCredential(const std::string& ssid) {
 }
 
 const WifiCredential* WifiCredentialStore::findCredential(const std::string& ssid) const {
+  ensureLoaded();
+
   const auto cred = find_if(credentials.begin(), credentials.end(),
                             [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
 
@@ -185,15 +195,22 @@ const WifiCredential* WifiCredentialStore::findCredential(const std::string& ssi
 bool WifiCredentialStore::hasSavedCredential(const std::string& ssid) const { return findCredential(ssid) != nullptr; }
 
 void WifiCredentialStore::setLastConnectedSsid(const std::string& ssid) {
+  ensureLoaded();
+
   if (lastConnectedSsid != ssid) {
     lastConnectedSsid = ssid;
     saveToFile();
   }
 }
 
-const std::string& WifiCredentialStore::getLastConnectedSsid() const { return lastConnectedSsid; }
+const std::string& WifiCredentialStore::getLastConnectedSsid() const {
+  ensureLoaded();
+  return lastConnectedSsid;
+}
 
 void WifiCredentialStore::clearLastConnectedSsid() {
+  ensureLoaded();
+
   if (!lastConnectedSsid.empty()) {
     lastConnectedSsid.clear();
     saveToFile();
@@ -201,8 +218,9 @@ void WifiCredentialStore::clearLastConnectedSsid() {
 }
 
 void WifiCredentialStore::clearAll() {
+  ensureLoaded();
+
   credentials.clear();
   lastConnectedSsid.clear();
   saveToFile();
-  LOG_DBG("WCS", "Cleared all WiFi credentials");
 }

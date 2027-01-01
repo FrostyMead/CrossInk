@@ -22,10 +22,10 @@ JSZIP = os.path.join(ROOT, "src", "network", "html", "js", "jszip.min.js")
 
 # slug -> (route, title, active, extra <head> markup)
 PAGES = {
-    "home":     ("/",         "CrossInk",                   "home",     ""),
-    "files":    ("/files",    "Files - CrossInk",           "files",    '  <script src="/js/jszip.min.js"></script>'),
-    "settings": ("/settings", "Settings - CrossInk Reader", "settings", ""),
-    "fonts":    ("/fonts",    "Fonts - CrossInk",           "fonts",    ""),
+    "home":     ("/",         "FrostInk",            "home",     ""),
+    "files":    ("/files",    "Files - FrostInk",    "files",    '  <script src="/js/jszip.min.js"></script>'),
+    "settings": ("/settings", "Settings - FrostInk", "settings", ""),
+    "fonts":    ("/fonts",    "Fonts - FrostInk",    "fonts",    ""),
 }
 ROUTE_TO_SLUG = {route: slug for slug, (route, *_rest) in PAGES.items()}
 
@@ -71,8 +71,8 @@ MOCK_API = {
     ],
     "/api/settings": [
         {"key": "darkMode", "name": "Dark Mode", "category": "Display", "type": "toggle", "value": 1},
-        {"key": "fontSize", "name": "Font Size", "category": "Display", "type": "enum",
-         "value": 1, "options": ["Small", "Medium", "Large"]},
+        {"key": "fontSize", "name": "Font Size", "category": "Reader", "type": "enum",
+         "value": 2, "options": ["10 pt", "12 pt", "14 pt", "16 pt"]},
         {"key": "margin", "name": "Page Margin", "category": "Reading", "type": "value",
          "value": 20, "min": 0, "max": 50, "step": 5},
         {"key": "sleepScreen", "name": "Sleep Screen", "category": "Reading", "type": "enum",
@@ -128,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"CrossInk web preview: http://localhost:{port}  (Ctrl+C to stop)")
+    print(f"FrostInk web preview: http://localhost:{port}  (Ctrl+C to stop)")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

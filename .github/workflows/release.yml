@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "FrostInk version, for example 1.0.1"
+        description: "FrostInk version, for example 1.5.1"
         required: true
         type: string
 
@@ -53,7 +53,7 @@ jobs:
           VERSION="$VERSION_INPUT"
           VERSION="${VERSION#v}"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-            echo "Version must contain three or four numeric segments (for example 1.0.1)" >&2
+            echo "Version must contain three or four numeric segments (for example 1.5.1)" >&2
             exit 1
           fi
           echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
@@ -81,6 +81,11 @@ jobs:
         env:
           CROSSINK_RELEASE_VERSION: ${{ env.RELEASE_VERSION }}
         run: pio run -e default
+
+      - name: Install simulator dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes libsdl2-dev
 
       - name: Smoke test Frost theme
         run: python3 scripts/run_simulator_smoke_test.py --env simulator --theme frost

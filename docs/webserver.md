@@ -49,7 +49,7 @@ Open the reader's QR code on your phone or use the displayed address on your com
 - **Add books** opens the upload picker in `/Books`. Select several books at once or drop them into the picker. EPUB optimization is optional.
 - **Add manga** opens Manga Lab in `/Comics`. Drop a CBZ, ZIP or comic EPUB, or choose an image folder. Check reading order, preview a panel and choose **Send to reader**. **Save EPUB** keeps a copy on your computer instead.
 - For a series, choose **Browse comics**, create and open a folder, then choose **Add manga** there. Duplicate uploads receive numbered filenames.
-- **Check for updates** on Home compares the installed version with [published FrostInk releases](https://github.com/FrostyMead/CrossInk/releases). See [OTA instructions](frostink-ota.md) for installation.
+- **Check for updates** on Home compares the installed version with [published FrostInk releases](https://github.com/FrostyMead/frostINK/releases). See [OTA instructions](frostink-ota.md) for installation.
 
 ## Join Network Mode
 

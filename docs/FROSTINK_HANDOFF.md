@@ -2,21 +2,21 @@
 
 Last updated: 2026-08-12 (Australia/Melbourne)
 
-This file is the continuation point for FrostInk work started in the Codex X4 workspace. The source of truth is the `codex/feat-ui-polish` branch in `FrostyMead/CrossInk`.
+This file is the continuation point for FrostInk work started in the Codex X4 workspace. The source of truth is the `main` branch in `FrostyMead/frostINK`.
 
 ## Continue on another computer
 
 ```sh
-git clone https://github.com/FrostyMead/CrossInk.git
-cd CrossInk
-git switch codex/feat-ui-polish
+git clone https://github.com/FrostyMead/frostINK.git
+cd frostINK
+git switch main
 ```
 
 Before changing EPUB layout or image rendering, read `AGENTS.md` and `.claude/CONTEXT.md`. Generated firmware, PlatformIO output, and `dist-publish/` are intentionally ignored; rebuild them from the committed source.
 
 ## Session history
 
-The work started from `uxjulia/crossink` and was forked as `FrostyMead/CrossInk`.
+The work started from `uxjulia/crossink` and was forked as `FrostyMead/CrossInk` and later renamed to `FrostyMead/frostINK`.
 
 Published branch history before this handoff includes:
 

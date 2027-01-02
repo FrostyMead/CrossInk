@@ -5,7 +5,7 @@ title: Safe FrostInk OTA
 # Safe FrostInk OTA
 
 FrostInk checks the latest **published, non-prerelease** release in
-`FrostyMead/CrossInk`. Draft releases are deliberately invisible to the device,
+`FrostyMead/frostINK`. Draft releases are deliberately invisible to the device,
 which creates a manual hardware-test gate before an update can reach OTA users.
 
 ## Safety model

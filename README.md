@@ -53,7 +53,7 @@ My goal with this fork was to maintain the core Crosspoint firmware while integr
 - Reading [progress sync](./docs/nearby-position-sync.md) between two CrossInk devices.
 - Added customizable Auto Page Turn Interval (anything between 5-120 seconds).
 - Added ability to view Recent Books as a 3x3 grid view.
-- To view FrostInk builds and release notes, visit the [FrostInk releases](https://github.com/FrostyMead/CrossInk/releases) page.
+- To view FrostInk builds and release notes, visit the [FrostInk releases](https://github.com/FrostyMead/frostINK/releases) page.
 
 ---
 

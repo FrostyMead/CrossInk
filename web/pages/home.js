@@ -37,7 +37,7 @@ check.onclick = async () => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
   try {
-    const response = await fetch("https://api.github.com/repos/FrostyMead/CrossInk/releases/latest",
+    const response = await fetch("https://api.github.com/repos/FrostyMead/frostINK/releases/latest",
       { cache: "no-store", signal: controller.signal });
     if (!response.ok) throw new Error();
     const release = await response.json();

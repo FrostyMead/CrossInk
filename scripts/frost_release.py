@@ -5,7 +5,7 @@ import json
 import re
 import subprocess
 
-REPO = "FrostyMead/CrossInk"
+REPO = "FrostyMead/frostINK"
 
 
 def run(*args):

@@ -7,7 +7,7 @@ nav_order: 1
 
 Welcome to FrostInk, a personal X4 reader firmware built on CrossInk and CrossPoint Reader.
 
-[View FrostInk on GitHub](https://github.com/FrostyMead/CrossInk)
+[View FrostInk on GitHub](https://github.com/FrostyMead/frostINK)
 
 ## User Docs
 
